@@ -18,7 +18,7 @@ import org.apache.log4j.Logger;
 import org.apache.spark.SparkConf;
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
-import org.apache.spark.util.LongAccumulator;
+import org.apache.spark.storage.StorageLevel;
 import org.apache.zookeeper.server.ByteBufferInputStream;
 import org.jdom.Document;
 import org.jdom.Element;
@@ -37,6 +37,8 @@ import eu.dnetlib.iis.common.schemas.ReportEntry;
 import eu.dnetlib.iis.common.spark.JavaSparkContextFactory;
 import eu.dnetlib.iis.importer.schemas.DocumentContent;
 import eu.dnetlib.iis.metadataextraction.schemas.ExtractedDocumentMetadata;
+import eu.dnetlib.iis.wf.importer.content.RetrievalCounters;
+import eu.dnetlib.iis.wf.importer.content.RetrievedContent;
 import eu.dnetlib.iis.wf.importer.content.approver.ContentApprover;
 import eu.dnetlib.iis.wf.importer.content.approver.PDFHeaderBasedContentApprover;
 import eu.dnetlib.iis.wf.metadataextraction.grobid.GrobidClient;
@@ -117,7 +119,8 @@ public class MetadataExtractorJob {
 
             JavaRDD<DocumentContent> input = avroLoader.loadJavaRDD(sc, params.input, DocumentContent.class);
 
-            ExtractionResult result = extract(sc, input, params);
+            // no retrieval happens here: every record of the content datastore counts as CORRECT
+            ExtractionResult result = extractContent(sc, input, params);
 
             avroSaver.saveJavaRDD(result.meta, ExtractedDocumentMetadata.SCHEMA$,
                     params.outputRoot + "/" + params.outputNameMeta);
@@ -134,18 +137,27 @@ public class MetadataExtractorJob {
 
     /**
      * Runs the metadata extraction over the given input returning the three output datastores plus
-     * the report entries describing the processing result. The returned RDDs are cached, so the
-     * caller may safely derive several outputs without recomputing the extraction.
+     * the report entries describing the processing result. The intermediate records are persisted
+     * on disk (see below), so the caller may safely derive several outputs without paying for the
+     * extraction twice.
      */
-    public static ExtractionResult extract(JavaSparkContext sc, JavaRDD<DocumentContent> input, Params params) {
-        LongAccumulator invalidPdfCounter = sc.sc().longAccumulator("INVALID_PDF_HEADER");
-        Set<String> excludedIds = params.excludedIds();
-
+    public static ExtractionResult extract(JavaSparkContext sc, JavaRDD<RetrievedContent> input, Params params) {
         JavaRDD<ExtractionRecord> records = input
-                .filter(content -> !excludedIds.contains(content.getId().toString()))
-                .mapPartitions(partition -> new ExtractionPartitionIterator(partition, params, invalidPdfCounter))
+                .mapPartitions(partition -> new ExtractionPartitionIterator(partition, params))
                 .filter(record -> record != null);
-        records.cache();
+        // DISK_ONLY, not cache(): cache() is MEMORY_AND_DISK, and an ExtractionRecord carries the
+        // extracted document text (tens of KB per record) together with its faults. Held as
+        // deserialized Java objects that is an order of magnitude larger than the serialized form
+        // (Avro strings become two-byte String payloads), so it would fill the storage region,
+        // put pressure on the heap used by the PDF parsing itself and, once partitions get evicted,
+        // re-run the extraction (i.e. call Grobid again) on every subsequent pass.
+        //
+        // Persisting serialized blocks on the executor local disk (spark.local.dir) keeps the heap
+        // free and bounds the memory cost to a fixed buffer. The records are scanned several times
+        // (the counting pass below plus the meta/fault/transientFault writes, the cache update and
+        // the output write in the chain job), so local-disk reads are much cheaper than repeating
+        // the extraction.
+        records.persist(StorageLevel.DISK_ONLY());
 
         JavaRDD<ExtractedDocumentMetadata> meta = records
                 .filter(record -> record.meta != null)
@@ -157,19 +169,46 @@ public class MetadataExtractorJob {
                 .filter(record -> record.transientFault != null)
                 .map(record -> record.transientFault);
 
-        long metaCount = meta.count();
-        long faultCount = fault.count();
-        long transientFaultCount = transientFault.count();
+        RetrievalCounters retrievalCounters = new RetrievalCounters();
+        long metaCount = 0;
+        long faultCount = 0;
+        long transientFaultCount = 0;
+        long invalidPdfCount = 0;
+        // Exact counters, and no extra pass: the numbers are the RESULT of one job over the persisted
+        // records (one ExtractionCounts per partition, summed on the driver). This pass is the one
+        // that materializes the persistence above, so it replaces the three count() scans the earlier
+        // implementation needed -- and unlike accumulator updates performed inside a mapPartitions
+        // transformation, a task result is taken only from the successful attempt, so retried or
+        // speculatively executed tasks can not inflate the numbers. The retrieval counters of the
+        // content stage arrive the same way, carried by a trailer record per partition, because this
+        // job is the single consumer of that stage. The Oozie implementation got the same guarantee
+        // from the MapReduce output counters.
+        for (ExtractionCounts counts : records.mapPartitions(ExtractionRecord::countPerPartition).collect()) {
+            metaCount += counts.meta;
+            faultCount += counts.fault;
+            transientFaultCount += counts.transientFault;
+            invalidPdfCount += counts.invalidPdfHeader;
+            retrievalCounters.add(counts.retrievalCounters);
+        }
 
         JavaRDD<ReportEntry> reports = sc.parallelize(Lists.newArrayList(
                 ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_DOC_METADATA, metaCount),
                 ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_FAULT_TOTAL, faultCount),
                 ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_TRANSIENT_ERROR, transientFaultCount),
-                ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_FAULT_INVALID_PDF,
-                        invalidPdfCounter.value())));
+                ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_FAULT_INVALID_PDF, invalidPdfCount)));
 
         return new ExtractionResult(meta, fault, transientFault, reports, metaCount, faultCount,
-                transientFaultCount);
+                transientFaultCount, retrievalCounters);
+    }
+
+    /**
+     * Convenience entry point for callers that already hold plain {@link DocumentContent} records
+     * (the standalone CLI, which reads a content datastore): every record counts as a successful
+     * retrieval, since no retrieval happens here.
+     */
+    public static ExtractionResult extractContent(JavaSparkContext sc, JavaRDD<DocumentContent> input,
+            Params params) {
+        return extract(sc, input.map(RetrievedContent::correct), params);
     }
 
     /**
@@ -183,7 +222,8 @@ public class MetadataExtractorJob {
                 ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_FAULT_TOTAL, 0L),
                 ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_TRANSIENT_ERROR, 0L),
                 ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_FAULT_INVALID_PDF, 0L)));
-        return new ExtractionResult(sc.emptyRDD(), sc.emptyRDD(), sc.emptyRDD(), reports, 0L, 0L, 0L);
+        return new ExtractionResult(sc.emptyRDD(), sc.emptyRDD(), sc.emptyRDD(), reports, 0L, 0L, 0L,
+                new RetrievalCounters());
     }
 
     /**
@@ -227,19 +267,98 @@ public class MetadataExtractorJob {
         private final ExtractedDocumentMetadata meta;
         private final Fault fault;
         private final Fault transientFault;
+        /** Set when the record was rejected by the PDF header approver (INVALID_PDF_HEADER report). */
+        private final boolean invalidPdfHeader;
+        /**
+         * Set only on the trailer record of a partition: the retrieval counters observed while that
+         * partition was processed. Payload, fault and transientFault are all null on such a record.
+         */
+        private final RetrievalCounters retrievalCounters;
 
-        private ExtractionRecord(ExtractedDocumentMetadata meta, Fault fault, Fault transientFault) {
+        private ExtractionRecord(ExtractedDocumentMetadata meta, Fault fault, Fault transientFault,
+                boolean invalidPdfHeader, RetrievalCounters retrievalCounters) {
             this.meta = meta;
             this.fault = fault;
             this.transientFault = transientFault;
+            this.invalidPdfHeader = invalidPdfHeader;
+            this.retrievalCounters = retrievalCounters;
         }
 
         static ExtractionRecord ofMeta(ExtractedDocumentMetadata meta, Fault fault) {
-            return new ExtractionRecord(meta, fault, null);
+            return new ExtractionRecord(meta, fault, null, false, null);
         }
 
         static ExtractionRecord ofTransientFault(Fault transientFault) {
-            return new ExtractionRecord(null, null, transientFault);
+            return new ExtractionRecord(null, null, transientFault, false, null);
+        }
+
+        /** The same record, flagged as rejected by the PDF header approver. */
+        ExtractionRecord withInvalidPdfHeader() {
+            return new ExtractionRecord(meta, fault, transientFault, true, retrievalCounters);
+        }
+
+        /**
+         * The trailer emitted once per partition: how the content stage feeding this extraction
+         * ended for every input record (correct / too small / too big / unavailable).
+         */
+        static ExtractionRecord ofRetrievalCounters(RetrievalCounters retrievalCounters) {
+            return new ExtractionRecord(null, null, null, false, retrievalCounters);
+        }
+
+        /**
+         * Counts the outcomes of a whole partition, returning them as a single element. Turning the
+         * counters into the job's result is what makes them exact: Spark takes a task result only
+         * from the successful attempt, whereas accumulator updates performed inside a transformation
+         * are re-applied by every retry.
+         */
+        static Iterator<ExtractionCounts> countPerPartition(Iterator<ExtractionRecord> partition) {
+            long meta = 0;
+            long fault = 0;
+            long transientFault = 0;
+            long invalidPdfHeader = 0;
+            RetrievalCounters retrievalCounters = new RetrievalCounters();
+            while (partition.hasNext()) {
+                ExtractionRecord record = partition.next();
+                if (record.retrievalCounters != null) {
+                    retrievalCounters.add(record.retrievalCounters);
+                    continue;
+                }
+                if (record.meta != null) {
+                    meta++;
+                }
+                if (record.fault != null) {
+                    fault++;
+                }
+                if (record.transientFault != null) {
+                    transientFault++;
+                }
+                if (record.invalidPdfHeader) {
+                    invalidPdfHeader++;
+                }
+            }
+            return Collections.singletonList(new ExtractionCounts(meta, fault, transientFault,
+                    invalidPdfHeader, retrievalCounters)).iterator();
+        }
+    }
+
+    /** Per-partition outcome of a counting pass over {@link ExtractionRecord}s. */
+    static final class ExtractionCounts implements Serializable {
+
+        private static final long serialVersionUID = 1L;
+
+        final long meta;
+        final long fault;
+        final long transientFault;
+        final long invalidPdfHeader;
+        final RetrievalCounters retrievalCounters;
+
+        ExtractionCounts(long meta, long fault, long transientFault, long invalidPdfHeader,
+                RetrievalCounters retrievalCounters) {
+            this.meta = meta;
+            this.fault = fault;
+            this.transientFault = transientFault;
+            this.invalidPdfHeader = invalidPdfHeader;
+            this.retrievalCounters = retrievalCounters;
         }
     }
 
@@ -254,13 +373,16 @@ public class MetadataExtractorJob {
         public final JavaRDD<Fault> fault;
         public final JavaRDD<Fault> transientFault;
         public final JavaRDD<ReportEntry> reports;
+        /** Exact counters of the content retrieval stage feeding this extraction. */
+        public final RetrievalCounters retrievalCounters;
         public final long metaCount;
         public final long faultCount;
         public final long transientFaultCount;
 
         ExtractionResult(JavaRDD<ExtractedDocumentMetadata> meta, JavaRDD<Fault> fault,
                 JavaRDD<Fault> transientFault, JavaRDD<ReportEntry> reports,
-                long metaCount, long faultCount, long transientFaultCount) {
+                long metaCount, long faultCount, long transientFaultCount,
+                RetrievalCounters retrievalCounters) {
             this.meta = meta;
             this.fault = fault;
             this.transientFault = transientFault;
@@ -268,18 +390,24 @@ public class MetadataExtractorJob {
             this.metaCount = metaCount;
             this.faultCount = faultCount;
             this.transientFaultCount = transientFaultCount;
+            this.retrievalCounters = retrievalCounters;
         }
     }
 
     /**
      * Per-partition iterator performing the actual extraction, holding the (non-serializable)
      * Grobid client / CERMINE configuration for the lifetime of a single partition.
+     *
+     * <p>It is the single consumer of the content stage, which is why the retrieval outcomes are
+     * counted here: they are read from the {@link RetrievedContent} records and reported through a
+     * trailer record per partition, so retried tasks cannot inflate them.</p>
      */
     static class ExtractionPartitionIterator implements Iterator<ExtractionRecord> {
 
-        private final Iterator<DocumentContent> input;
+        private final Iterator<RetrievedContent> input;
         private final Params params;
-        private final LongAccumulator invalidPdfCounter;
+        private final Set<String> excludedIds;
+        private final RetrievalCounters retrievalCounters = new RetrievalCounters();
 
         private final ContentApprover contentApprover = new PDFHeaderBasedContentApprover();
         private final GrobidClient grobidClient;
@@ -288,14 +416,14 @@ public class MetadataExtractorJob {
 
         private ExtractionRecord nextRecord;
         private boolean exhausted;
+        private boolean trailerEmitted;
         private int currentProgress = 0;
         private long intervalTime;
 
-        ExtractionPartitionIterator(Iterator<DocumentContent> input, Params params,
-                LongAccumulator invalidPdfCounter) {
+        ExtractionPartitionIterator(Iterator<RetrievedContent> input, Params params) {
             this.input = input;
             this.params = params;
-            this.invalidPdfCounter = invalidPdfCounter;
+            this.excludedIds = params.excludedIds();
 
             if (StringUtils.isNotBlank(params.grobidServerUrl) && !UNDEFINED.equals(params.grobidServerUrl)) {
                 log.info("enabling metadata extraction relying on Grobid, url address: " + params.grobidServerUrl);
@@ -316,8 +444,16 @@ public class MetadataExtractorJob {
 
         @Override
         public boolean hasNext() {
-            if (nextRecord == null && !exhausted) {
-                nextRecord = fetchNext();
+            if (nextRecord == null) {
+                if (!exhausted) {
+                    nextRecord = fetchNext();
+                }
+                if (nextRecord == null && !trailerEmitted) {
+                    // one trailer per partition: the retrieval counters observed by this task, so the
+                    // counting pass can report them exactly without a second job over the content
+                    trailerEmitted = true;
+                    nextRecord = ExtractionRecord.ofRetrievalCounters(retrievalCounters);
+                }
             }
             return nextRecord != null;
         }
@@ -348,8 +484,21 @@ public class MetadataExtractorJob {
             return null;
         }
 
-        private ExtractionRecord process(DocumentContent content) {
+        private ExtractionRecord process(RetrievedContent retrieved) {
+            // counted here, as data: this iterator is the only consumer of the retrieval stage
+            retrievalCounters.record(retrieved.outcome);
+            if (!retrieved.isCorrect()) {
+                // the reason was already logged where the retrieval was attempted
+                return null;
+            }
+
+            DocumentContent content = retrieved.content;
             String documentId = content.getId().toString();
+
+            if (excludedIds.contains(documentId)) {
+                log.info("skipping processing for excluded id " + documentId);
+                return null;
+            }
 
             if (content.getPdf() == null) {
                 log.warn("no byte data found for id: " + content.getId());
@@ -360,9 +509,10 @@ public class MetadataExtractorJob {
 
             if (!contentApprover.approve(bytes)) {
                 log.info(INVALID_PDF_HEADER_MSG);
-                invalidPdfCounter.add(1);
+                // flagged on the record instead of incremented on a counter: the counting pass over
+                // the persisted records (ExtractionRecord.countPerPartition) reports it exactly
                 return handleException(new InvalidPdfException(INVALID_PDF_HEADER_MSG), documentId,
-                        EXTRACTED_METADATA_RECORD_ORIGIN_UNSPECIFIED, false);
+                        EXTRACTED_METADATA_RECORD_ORIGIN_UNSPECIFIED, false).withInvalidPdfHeader();
             }
 
             logProgress();

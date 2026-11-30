@@ -1,6 +1,5 @@
 package eu.dnetlib.iis.wf.importer.content;
 
-import java.io.Serializable;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -8,7 +7,6 @@ import java.util.NoSuchElementException;
 import org.apache.log4j.Logger;
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
-import org.apache.spark.util.LongAccumulator;
 
 import com.google.common.collect.Lists;
 
@@ -48,124 +46,89 @@ public class DocumentTextUrlBasedImporterJob {
     //------------------------ LOGIC --------------------------
 
     /**
-     * Retrieves the text content of the given urls. The returned RDD is not cached and must be
-     * consumed by exactly one action; the counters are valid only afterwards.
+     * Retrieves the text content of the given urls, producing exactly one {@link RetrievedText} per
+     * input record -- the text when retrieval succeeded, the skip reason otherwise.
+     *
+     * <p>The returned RDD is not persisted and must be consumed by exactly one action. Retrieval
+     * counters are derived from the {@link RetrievalOutcome}s by that single consumer (see
+     * {@link RetrievalCounters}), never from a global incremented while the retrieval was running.</p>
      */
-    public static TextImportResult importText(JavaSparkContext sc, JavaRDD<DocumentContentUrl> input,
+    public static JavaRDD<RetrievedText> importText(JavaSparkContext sc, JavaRDD<DocumentContentUrl> input,
             DocumentContentUrlBasedImporterJob.Params params) {
         if (params.hadoopConf == null) {
             params.hadoopConf = DocumentContentUrlBasedImporterJob.toMap(sc.hadoopConfiguration());
         }
-        LongAccumulator sizeExceededCounter = sc.sc().longAccumulator("TEXT_SIZE_EXCEEDED");
-        LongAccumulator sizeInvalidCounter = sc.sc().longAccumulator("TEXT_SIZE_INVALID");
-        LongAccumulator unavailableCounter = sc.sc().longAccumulator("TEXT_UNAVAILABLE");
-        LongAccumulator correctCounter = sc.sc().longAccumulator("TEXT_CORRECT");
-
-        JavaRDD<DocumentText> text = input
-                .mapPartitions(partition -> new TextRetrievalIterator(partition, params,
-                        sizeExceededCounter, sizeInvalidCounter, unavailableCounter, correctCounter));
-        return new TextImportResult(text, sizeExceededCounter, sizeInvalidCounter, unavailableCounter,
-                correctCounter);
+        return input.mapPartitions(partition -> new TextRetrievalIterator(partition, params));
     }
 
     /**
-     * Builds the report entries of a completed import. Must be called only after an action
-     * consuming {@code result.text} has finished.
+     * Builds the report entries for the given counters.
      *
      * @param prefix report key prefix, e.g. {@code import.contents.jats} for the PMC path
      */
-    public static List<ReportEntry> reportEntries(TextImportResult result, String prefix) {
+    public static List<ReportEntry> reportEntries(RetrievalCounters counters, String prefix) {
         return Lists.newArrayList(
                 ReportEntryFactory.createCounterReportEntry(prefix + ".correct",
-                        result.correctCounter.value()),
+                        counters.getCorrect()),
                 ReportEntryFactory.createCounterReportEntry(prefix + ".invalid.sizeExceeded",
-                        result.sizeExceededCounter.value()),
+                        counters.getSizeExceeded()),
                 ReportEntryFactory.createCounterReportEntry(prefix + ".invalid.sizeInvalid",
-                        result.sizeInvalidCounter.value()),
+                        counters.getSizeInvalid()),
                 ReportEntryFactory.createCounterReportEntry(prefix + ".invalid.unavailable",
-                        result.unavailableCounter.value()));
+                        counters.getUnavailable()));
     }
 
-    /** Persists the retrieved text; used by the standalone entry point. */
-    public static void save(JavaSparkContext sc, TextImportResult result, String output) {
-        avroSaver.saveJavaRDD(result.text, DocumentText.SCHEMA$, output);
+    /** Persists the retrieved text, skipping the records whose retrieval was not successful. */
+    public static void save(JavaSparkContext sc, JavaRDD<RetrievedText> retrieved, String output) {
+        avroSaver.saveJavaRDD(retrieved.filter(RetrievedText::isCorrect).map(r -> r.text),
+                DocumentText.SCHEMA$, output);
     }
 
     //------------------------ PRIVATE --------------------------
 
     /**
-     * Per-partition retrieval iterator. Only the (small) url metadata is buffered, the text of a
-     * single record is fetched lazily.
+     * Per-partition retrieval iterator producing exactly one {@link RetrievedText} per input url:
+     * the text on success, the skip reason otherwise. Nothing is counted here -- the outcome IS the
+     * data, so the single consumer can count it exactly. The text of a single record is still
+     * fetched lazily.
      */
-    static class TextRetrievalIterator implements Iterator<DocumentText>, Serializable {
+    static class TextRetrievalIterator implements Iterator<RetrievedText> {
 
-        private static final long serialVersionUID = 1L;
-
-        private final List<DocumentContentUrl> urls;
+        private final Iterator<DocumentContentUrl> urls;
         private final transient ContentRetrievalContext contentRetrievalContext;
-        private final LongAccumulator sizeExceededCounter;
-        private final LongAccumulator sizeInvalidCounter;
-        private final LongAccumulator unavailableCounter;
-        private final LongAccumulator correctCounter;
-
-        private int index;
-        private DocumentText nextText;
 
         TextRetrievalIterator(Iterator<DocumentContentUrl> partition,
-                DocumentContentUrlBasedImporterJob.Params params,
-                LongAccumulator sizeExceededCounter, LongAccumulator sizeInvalidCounter,
-                LongAccumulator unavailableCounter, LongAccumulator correctCounter) {
-            this.urls = Lists.newArrayList(partition);
-            this.sizeExceededCounter = sizeExceededCounter;
-            this.sizeInvalidCounter = sizeInvalidCounter;
-            this.unavailableCounter = unavailableCounter;
-            this.correctCounter = correctCounter;
+                DocumentContentUrlBasedImporterJob.Params params) {
+            this.urls = partition;
             // the S3 client held by the context is not serializable -> instantiate inside the task
             this.contentRetrievalContext = DocumentContentUrlBasedImporterJob.createRetrievalContext(params);
         }
 
         @Override
         public boolean hasNext() {
-            if (nextText == null) {
-                nextText = fetchNext();
-            }
-            return nextText != null;
+            return urls.hasNext();
         }
 
         @Override
-        public DocumentText next() {
-            if (!hasNext()) {
+        public RetrievedText next() {
+            if (!urls.hasNext()) {
                 throw new NoSuchElementException();
             }
-            DocumentText result = nextText;
-            nextText = null;
-            return result;
+            return process(urls.next());
         }
 
-        private DocumentText fetchNext() {
-            while (index < urls.size()) {
-                DocumentText text = process(urls.get(index++));
-                if (text != null) {
-                    return text;
-                }
-            }
-            return null;
-        }
-
-        private DocumentText process(DocumentContentUrl docUrl) {
+        private RetrievedText process(DocumentContentUrl docUrl) {
             if (docUrl.getContentSizeKB() <= 0) {
                 log.warn("content " + docUrl.getId() + " discarded for location: " + docUrl.getUrl()
                         + " and size [kB]: " + docUrl.getContentSizeKB()
                         + ", size is expected to be greater than 0!");
-                sizeInvalidCounter.add(1);
-                return null;
+                return RetrievedText.skipped(RetrievalOutcome.SIZE_INVALID);
             }
             if (docUrl.getContentSizeKB() > contentRetrievalContext.getMaxFileSizeKB()) {
                 log.warn("skipping processing for id " + docUrl.getId() + " due to max file size limit="
                         + contentRetrievalContext.getMaxFileSizeKB() + " KB exceeded: "
                         + docUrl.getContentSizeKB() + " KB");
-                sizeExceededCounter.add(1);
-                return null;
+                return RetrievedText.skipped(RetrievalOutcome.SIZE_EXCEEDED);
             }
 
             long startTime = System.currentTimeMillis();
@@ -176,51 +139,24 @@ public class DocumentTextUrlBasedImporterJob {
                         docUrl.getUrl().toString(), contentRetrievalContext);
                 log.info("text content retrieval for id: " + docUrl.getId() + " took: "
                         + (System.currentTimeMillis() - startTime) + " ms");
-                correctCounter.add(1);
-                return DocumentText.newBuilder()
+                return RetrievedText.correct(DocumentText.newBuilder()
                         .setId(docUrl.getId())
                         .setText(new String(content, ObjectStoreContentProviderUtils.defaultEncoding))
-                        .build();
+                        .build());
             } catch (S3EndpointNotFoundException e) {
                 throw new IllegalStateException("Got S3 link: " + docUrl.getUrl()
                         + " but no S3 endpoint was specified in job configuration!", e);
             } catch (InvalidSizeException e) {
                 log.warn("content " + docUrl.getId() + " discarded for location: " + docUrl.getUrl()
                         + ", real size is expected to be greater than 0!");
-                sizeInvalidCounter.add(1);
-                return null;
+                return RetrievedText.skipped(RetrievalOutcome.SIZE_INVALID);
             } catch (Exception e) {
                 // parity with DocumentTextUrlBasedImporterMapper: any retrieval failure is counted
                 // as unavailable and must not fail the job
                 log.error("unexpected exception occured while obtaining content " + docUrl.getId()
                         + " for location: " + docUrl.getUrl(), e);
-                unavailableCounter.add(1);
-                return null;
+                return RetrievedText.skipped(RetrievalOutcome.UNAVAILABLE);
             }
-        }
-    }
-
-    /**
-     * Retrieved text plus the retrieval counters of a single {@link #importText} call.
-     */
-    public static final class TextImportResult implements Serializable {
-
-        private static final long serialVersionUID = 1L;
-
-        public final JavaRDD<DocumentText> text;
-        public final LongAccumulator sizeExceededCounter;
-        public final LongAccumulator sizeInvalidCounter;
-        public final LongAccumulator unavailableCounter;
-        public final LongAccumulator correctCounter;
-
-        TextImportResult(JavaRDD<DocumentText> text, LongAccumulator sizeExceededCounter,
-                LongAccumulator sizeInvalidCounter, LongAccumulator unavailableCounter,
-                LongAccumulator correctCounter) {
-            this.text = text;
-            this.sizeExceededCounter = sizeExceededCounter;
-            this.sizeInvalidCounter = sizeInvalidCounter;
-            this.unavailableCounter = unavailableCounter;
-            this.correctCounter = correctCounter;
         }
     }
 }

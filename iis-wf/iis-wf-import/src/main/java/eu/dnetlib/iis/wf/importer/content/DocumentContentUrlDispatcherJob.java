@@ -3,7 +3,9 @@ package eu.dnetlib.iis.wf.importer.content;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
@@ -12,7 +14,6 @@ import org.apache.log4j.Logger;
 import org.apache.spark.SparkConf;
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
-import org.apache.spark.util.LongAccumulator;
 
 import com.beust.jcommander.JCommander;
 import com.beust.jcommander.Parameter;
@@ -64,19 +65,18 @@ public class DocumentContentUrlDispatcherJob {
             input.cache();
 
             List<Port> ports = params.ports();
-            Map<String, LongAccumulator> counters = new HashMap<>();
-            for (Port port : ports) {
-                counters.put(port.name, sc.sc().longAccumulator("DISPATCHED_" + port.name));
-            }
             final Map<String, String> mimeTypeToPort = buildMimeTypeToPortMap(ports);
 
-            // single pass assigning each record to a port (null = unhandled, dropped)
-            input.foreach(record -> {
-                String portName = resolvePortName(record, mimeTypeToPort);
-                if (portName != null) {
-                    counters.get(portName).add(1);
-                }
-            });
+            // Exact dispatch counters. They are the RESULT of one job -- one map of counts per
+            // partition, merged on the driver -- instead of accumulator updates performed inside a
+            // transformation, which every task retry re-applies. The cost is the same single pass
+            // the accumulator version needed, and the values are guaranteed to match the records
+            // actually written to each port below.
+            Map<String, Long> dispatched = new HashMap<>();
+            for (Map<String, Long> partitionCounts : input
+                    .mapPartitions(partition -> countPerPort(partition, mimeTypeToPort)).collect()) {
+                partitionCounts.forEach((portName, count) -> dispatched.merge(portName, count, Long::sum));
+            }
 
             List<ReportEntry> reports = new ArrayList<>();
             for (Port port : ports) {
@@ -84,7 +84,7 @@ public class DocumentContentUrlDispatcherJob {
                         record -> port.name.equals(resolvePortName(record, mimeTypeToPort)));
                 if (port.reportEntryKey != null) {
                     reports.add(ReportEntryFactory.createCounterReportEntry(port.reportEntryKey,
-                            counters.get(port.name).value()));
+                            dispatched.getOrDefault(port.name, 0L)));
                 }
                 avroSaver.saveJavaRDD(portRdd, DocumentContentUrl.SCHEMA$,
                         params.outputRoot + "/" + port.name);
@@ -98,6 +98,23 @@ public class DocumentContentUrlDispatcherJob {
     }
 
     //------------------------ PRIVATE --------------------------
+
+    /**
+     * Counts the records dispatched to each port within a single partition, returned as the job's
+     * result: a retried or speculatively executed task contributes its counts once, and only when
+     * the attempt succeeds.
+     */
+    static Iterator<Map<String, Long>> countPerPort(Iterator<DocumentContentUrl> partition,
+            Map<String, String> mimeTypeToPort) {
+        Map<String, Long> counts = new HashMap<>();
+        while (partition.hasNext()) {
+            String portName = resolvePortName(partition.next(), mimeTypeToPort);
+            if (portName != null) {
+                counts.merge(portName, 1L, Long::sum);
+            }
+        }
+        return Collections.singletonList(counts).iterator();
+    }
 
     private static Map<String, String> buildMimeTypeToPortMap(List<Port> ports) {
         Map<String, String> mimeTypeToPort = new HashMap<>();

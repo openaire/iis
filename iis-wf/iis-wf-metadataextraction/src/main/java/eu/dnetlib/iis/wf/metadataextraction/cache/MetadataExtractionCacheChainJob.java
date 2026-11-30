@@ -32,6 +32,8 @@ import eu.dnetlib.iis.importer.auxiliary.schemas.DocumentContentUrl;
 import eu.dnetlib.iis.metadataextraction.schemas.ExtractedDocumentMetadata;
 import eu.dnetlib.iis.wf.importer.content.DocumentContentUrlBasedImporterJob;
 import eu.dnetlib.iis.wf.importer.content.DocumentTextUrlBasedImporterJob;
+import eu.dnetlib.iis.wf.importer.content.RetrievedContent;
+import eu.dnetlib.iis.wf.importer.content.RetrievedText;
 import eu.dnetlib.iis.wf.metadataextraction.MetadataExtractorJob;
 import eu.dnetlib.iis.wf.metadataextraction.pmc.PmcMetadataIngesterJob;
 import eu.dnetlib.iis.wf.transformers.ingest.pmc.metadata.PmcMetadataTransformerJob;
@@ -174,38 +176,43 @@ public class MetadataExtractionCacheChainJob {
             if (params.activeMetadataExtraction && hasWork) {
                 if (params.isPmcMode()) {
                     // PMC/JATS path -- the Oozie ingest_pmc_prefetched chain folded in:
-                    // import plaintext -> ingest JATS -> convert to the common metadata schema
-                    DocumentTextUrlBasedImporterJob.TextImportResult textImported =
+                    // import plaintext -> ingest JATS -> convert to the common metadata schema.
+                    // The retrieval runs inside the ingestion job's counting pass (one action) and the
+                    // outcome counters come back with it, so no accumulator is involved.
+                    JavaRDD<RetrievedText> retrievedText =
                             DocumentTextUrlBasedImporterJob.importText(sc, toBeProcessedUrls,
                                     params.toImportParams());
                     PmcMetadataIngesterJob.IngestResult ingested =
-                            PmcMetadataIngesterJob.ingest(sc, textImported.text, params.toPmcParams());
+                            PmcMetadataIngesterJob.ingest(retrievedText, params.toPmcParams());
                     newMeta = PmcMetadataTransformerJob.transform(ingested.meta);
                     newFault = ingested.fault;
-                    // these actions run the pipeline once (ingestion records are cached) and make
-                    // the counters final
-                    newMetaCount = newMeta.count();
-                    newFaultCount = newFault.count();
+                    // PmcMetadataTransformerJob.transform is a plain 1:1 map and the ingestion counters
+                    // are exact job results, so the transformed outputs are already counted: extra
+                    // count() calls would only re-read the persisted records.
+                    newMetaCount = ingested.metaCount;
+                    newFaultCount = ingested.faultCount;
                     List<ReportEntry> pmcReports = new ArrayList<>();
-                    pmcReports.addAll(DocumentTextUrlBasedImporterJob.reportEntries(textImported,
-                            params.contentReportPropertiesPrefix));
+                    pmcReports.addAll(DocumentTextUrlBasedImporterJob.reportEntries(
+                            ingested.retrievalCounters, params.contentReportPropertiesPrefix));
                     pmcReports.addAll(PmcMetadataIngesterJob.reportEntries(ingested,
                             params.reportPropertiesPrefix));
                     reports = sc.parallelize(pmcReports);
                 } else {
                     // PDF path -- content retrieval is embedded here (the Oozie prefetched step) so the
-                    // bytes are fetched for the not-yet-cached documents only, without materialization
-                    DocumentContentUrlBasedImporterJob.ImportResult imported =
+                    // bytes are fetched for the not-yet-cached documents only, without materialization.
+                    // Retrieval and extraction fuse into one stage, so the extraction job's counting
+                    // pass is also what produces the retrieval counters (exact, one action).
+                    JavaRDD<RetrievedContent> retrieved =
                             DocumentContentUrlBasedImporterJob.importContent(sc, toBeProcessedUrls,
                                     params.toImportParams());
                     MetadataExtractorJob.ExtractionResult extraction =
-                            MetadataExtractorJob.extract(sc, imported.content, params.toExtractionParams());
+                            MetadataExtractorJob.extract(sc, retrieved, params.toExtractionParams());
                     newMeta = extraction.meta;
                     newFault = extraction.fault;
                     newMetaCount = extraction.metaCount;
                     newFaultCount = extraction.faultCount;
                     reports = extraction.reports.union(sc.parallelize(
-                            DocumentContentUrlBasedImporterJob.reportEntries(imported,
+                            DocumentContentUrlBasedImporterJob.reportEntries(extraction.retrievalCounters,
                                     params.contentReportPropertiesPrefix)));
                 }
             } else {

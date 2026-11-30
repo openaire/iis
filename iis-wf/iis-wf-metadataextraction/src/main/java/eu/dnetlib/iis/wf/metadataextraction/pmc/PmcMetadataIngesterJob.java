@@ -16,7 +16,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.log4j.Logger;
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
-import org.apache.spark.util.LongAccumulator;
+import org.apache.spark.storage.StorageLevel;
 
 import com.beust.jcommander.JCommander;
 import com.beust.jcommander.Parameter;
@@ -28,6 +28,8 @@ import eu.dnetlib.iis.common.fault.FaultUtils;
 import eu.dnetlib.iis.common.report.ReportEntryFactory;
 import eu.dnetlib.iis.common.schemas.ReportEntry;
 import eu.dnetlib.iis.metadataextraction.schemas.DocumentText;
+import eu.dnetlib.iis.wf.importer.content.RetrievalCounters;
+import eu.dnetlib.iis.wf.importer.content.RetrievedText;
 import eu.dnetlib.iis.wf.ingest.pmc.metadata.JatsXmlHandler;
 import eu.dnetlib.iis.wf.ingest.pmc.metadata.MetadataImporter;
 import pl.edu.icm.sparkutils.avro.SparkAvroLoader;
@@ -65,18 +67,19 @@ public class PmcMetadataIngesterJob {
     //------------------------ LOGIC --------------------------
 
     /**
-     * Ingests the given {@link DocumentText} records. The returned RDDs are not cached and must be
-     * consumed by exactly one action each; the counters are valid only afterwards.
+     * Ingests the given {@link DocumentText} records. The intermediate records are persisted on disk
+     * so both outputs (meta and fault) are produced from a single JATS parse per document; the
+     * counters are valid only after an action has run.
      */
-    public static IngestResult ingest(JavaSparkContext sc, JavaRDD<DocumentText> input, Params params) {
-        LongAccumulator metaCounter = sc.sc().longAccumulator("PMC_META");
-        LongAccumulator faultCounter = sc.sc().longAccumulator("PMC_FAULT");
-
+    public static IngestResult ingest(JavaRDD<RetrievedText> input, Params params) {
         JavaRDD<IngestRecord> records = input
-                .mapPartitions(partition -> new IngestPartitionIterator(partition, params, metaCounter,
-                        faultCounter));
-        // both outputs are derived from these records: cache them so the JATS parsing runs once
-        records.cache();
+                .mapPartitions(partition -> new IngestPartitionIterator(partition, params));
+        // both outputs are derived from these records: persist them on disk so the JATS parsing runs
+        // once. DISK_ONLY for the same reason as in MetadataExtractorJob: an IngestRecord carries the
+        // parsed metadata (and, for a faulted record, the source XML in the fault text), which is far
+        // cheaper to keep serialized on disk than to hold as deserialized objects in the storage
+        // region -- a failed partition would otherwise mean re-parsing (and re-reading the content).
+        records.persist(StorageLevel.DISK_ONLY());
 
         // one record per parsed document: either meta, or meta+fault for a failed one
         JavaRDD<eu.dnetlib.iis.ingest.pmc.metadata.schemas.ExtractedDocumentMetadata> meta = records
@@ -86,16 +89,41 @@ public class PmcMetadataIngesterJob {
                 .filter(record -> record.fault != null)
                 .map(record -> record.fault);
 
-        return new IngestResult(meta, fault, metaCounter, faultCounter);
+        // Exact counters: the numbers are the RESULT of one job over the persisted records (one
+        // IngestCounts per partition), not accumulator updates performed inside the mapPartitions
+        // transformation -- those are re-applied by every task retry, which is precisely how a
+        // failed JATS parse (the case a fault counter is meant to measure) could inflate the report.
+        // The same pass materializes the persistence above, so it costs no extra scan. The retrieval
+        // counters of the content stage arrive the same way, carried by a trailer record per
+        // partition, because this job is the single consumer of that stage.
+        RetrievalCounters retrievalCounters = new RetrievalCounters();
+        long metaCount = 0;
+        long faultCount = 0;
+        for (IngestCounts counts : records.mapPartitions(IngestRecord::countPerPartition).collect()) {
+            metaCount += counts.meta;
+            faultCount += counts.fault;
+            retrievalCounters.add(counts.retrievalCounters);
+        }
+
+        return new IngestResult(meta, fault, metaCount, faultCount, retrievalCounters);
     }
 
-    /** Report entries of a completed ingestion; call only after an action has run. */
+    /**
+     * Convenience entry point for callers that already hold plain {@link DocumentText} records (the
+     * standalone CLI, which reads a text datastore): every record counts as a successful retrieval,
+     * since no retrieval happens here.
+     */
+    public static IngestResult ingestText(JavaRDD<DocumentText> input, Params params) {
+        return ingest(input.map(RetrievedText::correct), params);
+    }
+
+    /** Report entries of a completed ingestion. */
     public static List<ReportEntry> reportEntries(IngestResult result, String prefix) {
         return Lists.newArrayList(
                 ReportEntryFactory.createCounterReportEntry(prefix + ".processed.docMetadata",
-                        result.metaCounter.value()),
+                        result.metaCount),
                 ReportEntryFactory.createCounterReportEntry(prefix + ".processed.fault",
-                        result.faultCounter.value()));
+                        result.faultCount));
     }
 
     public static void main(String[] args) throws Exception {
@@ -107,7 +135,7 @@ public class PmcMetadataIngesterJob {
             HdfsRemove.remove(sc, params.outputRoot);
 
             JavaRDD<DocumentText> input = avroLoader.loadJavaRDD(sc, params.input, DocumentText.class);
-            IngestResult result = ingest(sc, input, params);
+            IngestResult result = ingestText(input, params);
 
             avroSaver.saveJavaRDD(result.meta,
                     eu.dnetlib.iis.ingest.pmc.metadata.schemas.ExtractedDocumentMetadata.SCHEMA$,
@@ -139,44 +167,102 @@ public class PmcMetadataIngesterJob {
 
         final eu.dnetlib.iis.ingest.pmc.metadata.schemas.ExtractedDocumentMetadata meta;
         final Fault fault;
+        /**
+         * Set only on the trailer record of a partition: the retrieval counters observed while that
+         * partition was processed. {@code meta} and {@code fault} are null on such a record.
+         */
+        final RetrievalCounters retrievalCounters;
 
         IngestRecord(eu.dnetlib.iis.ingest.pmc.metadata.schemas.ExtractedDocumentMetadata meta,
                 Fault fault) {
+            this(meta, fault, null);
+        }
+
+        private IngestRecord(eu.dnetlib.iis.ingest.pmc.metadata.schemas.ExtractedDocumentMetadata meta,
+                Fault fault, RetrievalCounters retrievalCounters) {
             this.meta = meta;
             this.fault = fault;
+            this.retrievalCounters = retrievalCounters;
+        }
+
+        /** The trailer emitted once per partition: how the content stage ended for every input record. */
+        static IngestRecord ofRetrievalCounters(RetrievalCounters retrievalCounters) {
+            return new IngestRecord(null, null, retrievalCounters);
+        }
+
+        /**
+         * Counts the outcomes of a whole partition, returning them as a single element so the totals
+         * become the job's result (exact under retries and speculation) instead of accumulator
+         * updates made inside a transformation.
+         */
+        static Iterator<IngestCounts> countPerPartition(Iterator<IngestRecord> partition) {
+            long meta = 0;
+            long fault = 0;
+            RetrievalCounters retrievalCounters = new RetrievalCounters();
+            while (partition.hasNext()) {
+                IngestRecord record = partition.next();
+                if (record.retrievalCounters != null) {
+                    retrievalCounters.add(record.retrievalCounters);
+                    continue;
+                }
+                if (record.meta != null) {
+                    meta++;
+                }
+                if (record.fault != null) {
+                    fault++;
+                }
+            }
+            return Collections.singletonList(new IngestCounts(meta, fault, retrievalCounters)).iterator();
+        }
+    }
+
+    /** Per-partition outcome of a counting pass over {@link IngestRecord}s. */
+    static final class IngestCounts implements Serializable {
+
+        private static final long serialVersionUID = 1L;
+
+        final long meta;
+        final long fault;
+        final RetrievalCounters retrievalCounters;
+
+        IngestCounts(long meta, long fault, RetrievalCounters retrievalCounters) {
+            this.meta = meta;
+            this.fault = fault;
+            this.retrievalCounters = retrievalCounters;
         }
     }
 
     /**
-     * Per-partition ingestion iterator. Records excluded by id or carrying blank text are skipped
+     * Per-partition ingestion iterator. It is the single consumer of the text retrieval stage, so it
+     * counts the retrieval outcomes (reporting them through a trailer record per partition) and parses
+     * every successfully retrieved document. Records excluded by id or carrying blank text are skipped
      * silently, exactly like the MapReduce mapper.
      */
-    static class IngestPartitionIterator implements Iterator<IngestRecord>, Serializable {
+    static class IngestPartitionIterator implements Iterator<IngestRecord> {
 
-        private static final long serialVersionUID = 1L;
-
-        private final List<DocumentText> texts;
+        private final Iterator<RetrievedText> input;
         private final Set<String> excludedIds;
         private final org.jdom.Namespace oaiNamespace;
-        private final LongAccumulator metaCounter;
-        private final LongAccumulator faultCounter;
+        private final RetrievalCounters retrievalCounters = new RetrievalCounters();
 
-        private int index;
         private IngestRecord next;
+        private boolean trailerEmitted;
 
-        IngestPartitionIterator(Iterator<DocumentText> partition, Params params,
-                LongAccumulator metaCounter, LongAccumulator faultCounter) {
-            this.texts = Lists.newArrayList(partition);
+        IngestPartitionIterator(Iterator<RetrievedText> partition, Params params) {
+            this.input = partition;
             this.excludedIds = params.excludedIds();
             this.oaiNamespace = params.oaiNamespace();
-            this.metaCounter = metaCounter;
-            this.faultCounter = faultCounter;
         }
 
         @Override
         public boolean hasNext() {
             if (next == null) {
                 next = fetchNext();
+                if (next == null && !trailerEmitted) {
+                    // one trailer per partition: the retrieval counters observed by this task
+                    trailerEmitted = true;
+                    next = IngestRecord.ofRetrievalCounters(retrievalCounters);
+                }
             }
             return next != null;
         }
@@ -192,8 +278,8 @@ public class PmcMetadataIngesterJob {
         }
 
         private IngestRecord fetchNext() {
-            while (index < texts.size()) {
-                IngestRecord record = process(texts.get(index++));
+            while (input.hasNext()) {
+                IngestRecord record = process(input.next());
                 if (record != null) {
                     return record;
                 }
@@ -201,7 +287,15 @@ public class PmcMetadataIngesterJob {
             return null;
         }
 
-        private IngestRecord process(DocumentText documentText) {
+        private IngestRecord process(RetrievedText retrieved) {
+            // counted here, as data: this iterator is the only consumer of the retrieval stage
+            retrievalCounters.record(retrieved.outcome);
+            if (!retrieved.isCorrect()) {
+                // the reason was already logged where the retrieval was attempted
+                return null;
+            }
+
+            DocumentText documentText = retrieved.text;
             String documentId = documentText.getId().toString();
             if (excludedIds.contains(documentId)) {
                 log.info("skipping processing for excluded id " + documentId);
@@ -218,7 +312,6 @@ public class PmcMetadataIngesterJob {
             try {
                 output.setText(MetadataImporter.extractText(pmcXml, oaiNamespace));
                 MetadataImporter.extractMetadata(pmcXml, output);
-                metaCounter.add(1);
                 return new IngestRecord(output.build(), null);
             } catch (Exception e) {
                 log.error("unexpected exception occured while ingesting PMC record " + documentId, e);
@@ -232,8 +325,6 @@ public class PmcMetadataIngesterJob {
                 }
                 Map<CharSequence, CharSequence> supplementaryData = new HashMap<>();
                 supplementaryData.put(FAULT_TEXT, documentText.getText());
-                metaCounter.add(1);
-                faultCounter.add(1);
                 return new IngestRecord(output.build(),
                         FaultUtils.exceptionToFault(documentText.getId(), e, supplementaryData));
             }
@@ -303,15 +394,21 @@ public class PmcMetadataIngesterJob {
 
         public final JavaRDD<eu.dnetlib.iis.ingest.pmc.metadata.schemas.ExtractedDocumentMetadata> meta;
         public final JavaRDD<Fault> fault;
-        public final LongAccumulator metaCounter;
-        public final LongAccumulator faultCounter;
+        /** Exact counters of the text retrieval stage feeding this ingestion. */
+        public final RetrievalCounters retrievalCounters;
+        /** Exact number of records written to the meta output (including the empty markers). */
+        public final long metaCount;
+        /** Exact number of fault records. */
+        public final long faultCount;
 
         IngestResult(JavaRDD<eu.dnetlib.iis.ingest.pmc.metadata.schemas.ExtractedDocumentMetadata> meta,
-                JavaRDD<Fault> fault, LongAccumulator metaCounter, LongAccumulator faultCounter) {
+                JavaRDD<Fault> fault, long metaCount, long faultCount,
+                RetrievalCounters retrievalCounters) {
             this.meta = meta;
             this.fault = fault;
-            this.metaCounter = metaCounter;
-            this.faultCounter = faultCounter;
+            this.metaCount = metaCount;
+            this.faultCount = faultCount;
+            this.retrievalCounters = retrievalCounters;
         }
     }
 }

@@ -14,7 +14,6 @@ import org.apache.log4j.Logger;
 import org.apache.spark.SparkConf;
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
-import org.apache.spark.util.LongAccumulator;
 
 import com.beust.jcommander.JCommander;
 import com.beust.jcommander.Parameter;
@@ -44,9 +43,10 @@ import pl.edu.icm.sparkutils.avro.SparkAvroSaver;
  * the S3 endpoint and credentials are resolved exactly as in the MapReduce implementation
  * (including the {@code hadoop.security.credential.provider.path} mechanism).</p>
  *
- * <p>Records are skipped when: the declared content size is not greater than 0, the declared
- * content size exceeds {@code -maxFileSizeMb}, or content retrieval fails. Such records are
- * counted and reported but do not fail the job.</p>
+ * <p>Records whose content can not be retrieved (declared or actual size not greater than 0,
+ * declared size above {@code -maxFileSizeMb}, or a failed download) are emitted as skipped
+ * {@link RetrievedContent} records carrying the reason instead of vanishing silently, so the
+ * consumer can count them exactly.</p>
  */
 public class DocumentContentUrlBasedImporterJob {
 
@@ -68,60 +68,52 @@ public class DocumentContentUrlBasedImporterJob {
 
     /**
      * Reusable in-process entry point: retrieves the content of every given
-     * {@link DocumentContentUrl}, returning the resulting {@link DocumentContent} RDD together with
-     * the retrieval counters.
+     * {@link DocumentContentUrl}, producing exactly one {@link RetrievedContent} per input record --
+     * the content when the retrieval succeeded, the skip reason otherwise.
      *
      * <p>The returned RDD is NOT materialized and is not cached, so the caller is responsible for
-     * triggering exactly one action (any additional action would re-download every content). The
-     * counters are only meaningful after that action completed. This is what
-     * {@code MetadataExtractionCacheChainJob} uses to fetch the bytes of the not-yet-cached
-     * documents only, instead of importing the whole object store subset up front.</p>
+     * triggering exactly one action (any additional action would re-download every content).
+     * Retrieval counters are deliberately not tracked here: they are derived from the
+     * {@link RetrievalOutcome}s by the single consumer, in the same job that consumes the content
+     * (see {@link RetrievalCounters}). This is what {@code MetadataExtractionCacheChainJob} uses to
+     * fetch the bytes of the not-yet-cached documents only, instead of importing the whole object
+     * store subset up front.</p>
      */
-    public static ImportResult importContent(JavaSparkContext sc, JavaRDD<DocumentContentUrl> input,
-            Params params) {
+    public static JavaRDD<RetrievedContent> importContent(JavaSparkContext sc,
+            JavaRDD<DocumentContentUrl> input, Params params) {
         if (params.hadoopConf == null) {
             // the task-side Configuration is built from scratch, so the driver settings it needs
             // (fs.defaultFS, HDFS HA properties for jceks://hdfs/... credential providers) are
             // carried over explicitly
             params.hadoopConf = toMap(sc.hadoopConfiguration());
         }
-        LongAccumulator sizeExceededCounter = sc.sc().longAccumulator("SIZE_EXCEEDED");
-        LongAccumulator sizeInvalidCounter = sc.sc().longAccumulator("SIZE_INVALID");
-        LongAccumulator unavailableCounter = sc.sc().longAccumulator("UNAVAILABLE");
-        LongAccumulator correctCounter = sc.sc().longAccumulator("CORRECT");
-
-        JavaRDD<DocumentContent> content = input
-                .mapPartitions(partition -> new ContentRetrievalIterator(partition, params,
-                        sizeExceededCounter, sizeInvalidCounter, unavailableCounter, correctCounter));
-        return new ImportResult(content, sizeExceededCounter, sizeInvalidCounter, unavailableCounter,
-                correctCounter);
+        return input.mapPartitions(partition -> new ContentRetrievalIterator(partition, params));
     }
 
     /** Report key prefix of the content importer (PDF path). */
     public static final String DEFAULT_REPORT_PREFIX = "import.contents.pdf";
 
-    /**
-     * Builds the report entries described by an {@link ImportResult}. Must be called only after an
-     * action consuming {@code result.content} has completed, otherwise the counters are incomplete.
-     */
-    public static List<ReportEntry> reportEntries(ImportResult result) {
-        return reportEntries(result, DEFAULT_REPORT_PREFIX);
+    /** Builds the report entries for the given counters, using {@link #DEFAULT_REPORT_PREFIX}. */
+    public static List<ReportEntry> reportEntries(RetrievalCounters counters) {
+        return reportEntries(counters, DEFAULT_REPORT_PREFIX);
     }
 
     /**
-     * Builds the report entries using the given key prefix, so the same importer can report as
-     * {@code import.contents.pdf} (default) or another namespace when reused elsewhere.
+     * Builds the report entries for the given counters using the given key prefix, so the same
+     * importer can report as {@code import.contents.pdf} (default) or another namespace when reused
+     * elsewhere. The counters must be aggregated from the {@link RetrievedContent} records the
+     * consumer processed -- never from a global incremented while the retrieval was running.
      */
-    public static List<ReportEntry> reportEntries(ImportResult result, String prefix) {
+    public static List<ReportEntry> reportEntries(RetrievalCounters counters, String prefix) {
         return Lists.newArrayList(
                 ReportEntryFactory.createCounterReportEntry(prefix + ".correct",
-                        result.correctCounter.value()),
+                        counters.getCorrect()),
                 ReportEntryFactory.createCounterReportEntry(prefix + ".invalid.sizeExceeded",
-                        result.sizeExceededCounter.value()),
+                        counters.getSizeExceeded()),
                 ReportEntryFactory.createCounterReportEntry(prefix + ".invalid.sizeInvalid",
-                        result.sizeInvalidCounter.value()),
+                        counters.getSizeInvalid()),
                 ReportEntryFactory.createCounterReportEntry(prefix + ".invalid.unavailable",
-                        result.unavailableCounter.value()));
+                        counters.getUnavailable()));
     }
 
     public static void main(String[] args) throws Exception {
@@ -132,49 +124,21 @@ public class DocumentContentUrlBasedImporterJob {
             Configuration hadoopConf = sc.hadoopConfiguration();
 
             HdfsUtils.remove(hadoopConf, params.output);
-            if (params.outputReportPath != null) {
-                HdfsUtils.remove(hadoopConf, params.outputReportPath);
-            }
 
             JavaRDD<DocumentContentUrl> input = avroLoader.loadJavaRDD(sc, params.input, DocumentContentUrl.class);
 
-            ImportResult result = importContent(sc, input, params);
+            JavaRDD<RetrievedContent> retrieved = importContent(sc, input, params);
 
             // The content is downloaded HERE, exactly once: saveJavaRDD() is the only action
             // (saveAsNewAPIHadoopFile). Do not add a count()/collect() before it -- the RDD is not
-            // cached, so every extra action would re-download every PDF from the object store.
-            avroSaver.saveJavaRDD(result.content, DocumentContent.SCHEMA$, params.output);
-
-            if (params.outputReportPath != null) {
-                // Accumulators are valid after the action above completed.
-                avroSaver.saveJavaRDD(sc.parallelize(reportEntries(result)).repartition(1),
-                        ReportEntry.SCHEMA$, params.outputReportPath);
-            }
-        }
-    }
-
-    /**
-     * Content RDD plus the retrieval counters of a single
-     * {@link #importContent(JavaSparkContext, JavaRDD, Params)} call.
-     */
-    public static final class ImportResult implements Serializable {
-
-        private static final long serialVersionUID = 1L;
-
-        public final JavaRDD<DocumentContent> content;
-        public final LongAccumulator sizeExceededCounter;
-        public final LongAccumulator sizeInvalidCounter;
-        public final LongAccumulator unavailableCounter;
-        public final LongAccumulator correctCounter;
-
-        ImportResult(JavaRDD<DocumentContent> content, LongAccumulator sizeExceededCounter,
-                LongAccumulator sizeInvalidCounter, LongAccumulator unavailableCounter,
-                LongAccumulator correctCounter) {
-            this.content = content;
-            this.sizeExceededCounter = sizeExceededCounter;
-            this.sizeInvalidCounter = sizeInvalidCounter;
-            this.unavailableCounter = unavailableCounter;
-            this.correctCounter = correctCounter;
+            // persisted, so every extra action would re-download every PDF from the object store.
+            //
+            // No retrieval report is written from this entry point: deriving the counters requires a
+            // second action over the outcomes, and this CLI has none to spare. The counters are
+            // reported where the retrieval is used as a library (the cache chain job), which is the
+            // only caller left now that the in-process chain replaced the standalone step.
+            avroSaver.saveJavaRDD(retrieved.filter(RetrievedContent::isCorrect).map(r -> r.content),
+                    DocumentContent.SCHEMA$, params.output);
         }
     }
 
@@ -226,78 +190,47 @@ public class DocumentContentUrlBasedImporterJob {
     //------------------------ PRIVATE --------------------------
 
     /**
-     * Per-partition content retrieval iterator. Only the (small) {@link DocumentContentUrl}
-     * metadata is buffered, whereas the (potentially large) content bytes of a single record are
-     * fetched lazily one at a time.
+     * Per-partition content retrieval iterator producing exactly one {@link RetrievedContent} per
+     * input url: the content on success, the skip reason otherwise. Nothing is counted here -- the
+     * outcome IS the data, so the single consumer can count it exactly. Content bytes are still
+     * fetched lazily, one record at a time.
      */
-    static class ContentRetrievalIterator implements Iterator<DocumentContent>, Serializable {
+    static class ContentRetrievalIterator implements Iterator<RetrievedContent> {
 
-        private static final long serialVersionUID = 1L;
-
-        private final List<DocumentContentUrl> urls;
+        private final Iterator<DocumentContentUrl> urls;
         private final transient ContentRetrievalContext contentRetrievalContext;
-        private final LongAccumulator sizeExceededCounter;
-        private final LongAccumulator sizeInvalidCounter;
-        private final LongAccumulator unavailableCounter;
-        private final LongAccumulator correctCounter;
 
-        private int index;
-        private DocumentContent nextContent;
-
-        ContentRetrievalIterator(Iterator<DocumentContentUrl> partition, Params params,
-                LongAccumulator sizeExceededCounter, LongAccumulator sizeInvalidCounter,
-                LongAccumulator unavailableCounter, LongAccumulator correctCounter) {
-            this.urls = Lists.newArrayList(partition);
-            this.sizeExceededCounter = sizeExceededCounter;
-            this.sizeInvalidCounter = sizeInvalidCounter;
-            this.unavailableCounter = unavailableCounter;
-            this.correctCounter = correctCounter;
+        ContentRetrievalIterator(Iterator<DocumentContentUrl> partition, Params params) {
+            this.urls = partition;
             // the S3 client held by the context is not serializable -> instantiate lazily inside the task
             this.contentRetrievalContext = createRetrievalContext(params);
         }
 
         @Override
         public boolean hasNext() {
-            if (nextContent == null) {
-                nextContent = fetchNext();
-            }
-            return nextContent != null;
+            return urls.hasNext();
         }
 
         @Override
-        public DocumentContent next() {
-            if (!hasNext()) {
+        public RetrievedContent next() {
+            if (!urls.hasNext()) {
                 throw new NoSuchElementException();
             }
-            DocumentContent result = nextContent;
-            nextContent = null;
-            return result;
+            return process(urls.next());
         }
 
-        private DocumentContent fetchNext() {
-            while (index < urls.size()) {
-                DocumentContent content = process(urls.get(index++));
-                if (content != null) {
-                    return content;
-                }
-            }
-            return null;
-        }
-
-        private DocumentContent process(DocumentContentUrl docUrl) {
+        private RetrievedContent process(DocumentContentUrl docUrl) {
             if (docUrl.getContentSizeKB() <= 0) {
                 log.warn("content " + docUrl.getId() + " discarded for location: " + docUrl.getUrl()
                         + " and size [kB]: " + docUrl.getContentSizeKB()
                         + ", size is expected to be greater than 0!");
-                sizeInvalidCounter.add(1);
-                return null;
+                return RetrievedContent.skipped(RetrievalOutcome.SIZE_INVALID);
             }
             if (docUrl.getContentSizeKB() > contentRetrievalContext.getMaxFileSizeKB()) {
                 log.info("content " + docUrl.getId() + " discarded for location: " + docUrl.getUrl()
                         + " and size [kB]: " + docUrl.getContentSizeKB() + ", size limit: "
                         + contentRetrievalContext.getMaxFileSizeKB() + " exceeded!");
-                sizeExceededCounter.add(1);
-                return null;
+                return RetrievedContent.skipped(RetrievalOutcome.SIZE_EXCEEDED);
             }
 
             long startTime = System.currentTimeMillis();
@@ -308,19 +241,17 @@ public class DocumentContentUrlBasedImporterJob {
                         contentRetrievalContext);
                 log.info("content retrieval for id: " + docUrl.getId() + " took: "
                         + (System.currentTimeMillis() - startTime) + " ms");
-                correctCounter.add(1);
-                return DocumentContent.newBuilder()
+                return RetrievedContent.correct(DocumentContent.newBuilder()
                         .setId(docUrl.getId())
                         .setPdf(ByteBuffer.wrap(content))
-                        .build();
+                        .build());
             } catch (S3EndpointNotFoundException e) {
                 throw new IllegalStateException("Got S3 link: " + docUrl.getUrl()
                         + " but no S3 endpoint was specified in job configuration!", e);
             } catch (InvalidSizeException e) {
                 log.warn("content " + docUrl.getId() + " discarded for location: " + docUrl.getUrl()
                         + ", real size is expected to be greater than 0!");
-                sizeInvalidCounter.add(1);
-                return null;
+                return RetrievedContent.skipped(RetrievalOutcome.SIZE_INVALID);
             } catch (Exception e) {
                 // Parity with DocumentContentUrlBasedImporterMapper, which catches Exception here:
                 // ANY retrieval failure is counted as unavailable and must not fail the job.
@@ -329,8 +260,7 @@ public class DocumentContentUrlBasedImporterJob {
                 // escape and abort the whole stage on the first missing object in the store.
                 log.error("unexpected exception occured while obtaining content " + docUrl.getId()
                         + " for location: " + docUrl.getUrl(), e);
-                unavailableCounter.add(1);
-                return null;
+                return RetrievedContent.skipped(RetrievalOutcome.UNAVAILABLE);
             }
         }
     }
@@ -347,9 +277,6 @@ public class DocumentContentUrlBasedImporterJob {
 
         @Parameter(names = "-output", required = true)
         public String output;
-
-        @Parameter(names = "-outputReportPath")
-        public String outputReportPath;
 
         @Parameter(names = "-maxFileSizeMb")
         public String maxFileSizeMb = "$UNDEFINED$";
