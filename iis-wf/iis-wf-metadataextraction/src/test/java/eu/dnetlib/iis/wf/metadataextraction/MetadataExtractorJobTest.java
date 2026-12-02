@@ -1,11 +1,13 @@
 package eu.dnetlib.iis.wf.metadataextraction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -98,6 +100,31 @@ public class MetadataExtractorJobTest extends TestWithSharedSparkSession {
         assertEquals(2, result.retrievalCounters.total());
         assertEquals(1, result.retrievalCounters.getCorrect());
         assertEquals(1, result.retrievalCounters.getSizeInvalid());
+    }
+
+    @Test
+    public void shouldPropagateUpstreamRetrievalFailures() {
+        // given: the importer signals a configuration error while the iterator advances (an s3:// url
+        // without -objectstoreS3Endpoint is reported as IllegalStateException, deliberately fatal)
+        Iterator<RetrievedContent> failingInput = new Iterator<RetrievedContent>() {
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            public RetrievedContent next() {
+                throw new IllegalStateException("Got S3 link but no S3 endpoint was specified");
+            }
+        };
+        MetadataExtractorJob.ExtractionPartitionIterator iterator =
+                new MetadataExtractorJob.ExtractionPartitionIterator(failingInput,
+                        new MetadataExtractorJob.Params());
+
+        // when/then: the failure must abort the task instead of being swallowed as a per-record error,
+        // otherwise the job succeeds with no outputs, no faults and no retrieval counters at all
+        IllegalStateException exception = assertThrows(IllegalStateException.class, iterator::hasNext);
+        assertEquals("Got S3 link but no S3 endpoint was specified", exception.getMessage());
     }
 
     private static DocumentContent content(String id, String payload) {

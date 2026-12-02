@@ -470,18 +470,37 @@ public class MetadataExtractorJob {
 
         private ExtractionRecord fetchNext() {
             while (input.hasNext()) {
+                RetrievedContent retrieved = input.next();
                 try {
-                    ExtractionRecord record = process(input.next());
+                    ExtractionRecord record = process(retrieved);
                     if (record != null) {
                         return record;
                     }
                 } catch (Exception e) {
-                    // never fail the whole partition on a single unexpected record
-                    log.error("unexpected error while processing record, skipping", e);
+                    // A single unexpected record must not fail the whole partition, but it must not
+                    // vanish either: report it as a fault (with the empty meta marker, so it is not
+                    // retried on every following run) exactly like a handled extraction failure.
+                    log.error("unexpected error while processing record, reporting a fault", e);
+                    return unexpectedFailure(retrieved, e);
                 }
             }
             close();
             return null;
+        }
+
+        /**
+         * Turns an unexpected processing error into a reportable failure, mirroring
+         * {@link #handleException(Exception, String, String, boolean)}. Returns {@code null} only when
+         * the record carries no identifier at all (nothing to report against).
+         */
+        private ExtractionRecord unexpectedFailure(RetrievedContent retrieved, Exception e) {
+            DocumentContent content = retrieved.content;
+            String documentId = content == null || content.getId() == null ? null : content.getId().toString();
+            if (documentId == null) {
+                log.error("unexpected error while processing a record with no identifier, skipping it", e);
+                return null;
+            }
+            return handleException(e, documentId, EXTRACTED_METADATA_RECORD_ORIGIN_UNSPECIFIED, true);
         }
 
         private ExtractionRecord process(RetrievedContent retrieved) {
