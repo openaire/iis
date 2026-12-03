@@ -2,7 +2,6 @@ package eu.dnetlib.iis.wf.metadataextraction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -54,8 +53,9 @@ public class MetadataExtractorJobTest extends TestWithSharedSparkSession {
         MetadataExtractorJob.ExtractionResult result =
                 MetadataExtractorJob.extract(sc, sc.parallelize(input, 2), new MetadataExtractorJob.Params());
 
-        // then: extraction counters (a rejected header produces a fault only, no metadata)
-        assertEquals(0, result.metaCount);
+        // then: extraction counters -- the rejected header yields an empty marker record (so the
+        // cache skips the document on the next run) together with the fault
+        assertEquals(1, result.metaCount);
         assertEquals(1, result.faultCount);
         assertEquals(0, result.transientFaultCount);
 
@@ -67,14 +67,18 @@ public class MetadataExtractorJobTest extends TestWithSharedSparkSession {
         assertEquals(4, result.retrievalCounters.total());
 
         // and: no trailer record leaked into the datastores
-        assertTrue(result.meta.collect().isEmpty());
+        List<eu.dnetlib.iis.metadataextraction.schemas.ExtractedDocumentMetadata> meta =
+                result.meta.collect();
+        assertEquals(1, meta.size());
+        assertEquals("doc-invalid-pdf", meta.get(0).getId().toString());
+        assertEquals(MetadataExtractorJob.EMPTY_META, meta.get(0).getPublicationTypeName().toString());
         List<Fault> faults = result.fault.collect();
         assertEquals(1, faults.size());
 
         // and: the report entries carry the same numbers
         Map<String, String> reports = result.reports.collect().stream().collect(Collectors.toMap(
                 entry -> entry.getKey().toString(), entry -> entry.getValue().toString()));
-        assertEquals("0", reports.get(MetadataExtractorJob.REPORT_KEY_PROCESSED_DOC_METADATA));
+        assertEquals("1", reports.get(MetadataExtractorJob.REPORT_KEY_PROCESSED_DOC_METADATA));
         assertEquals("1", reports.get(MetadataExtractorJob.REPORT_KEY_PROCESSED_FAULT_TOTAL));
         assertEquals("1", reports.get(MetadataExtractorJob.REPORT_KEY_PROCESSED_FAULT_INVALID_PDF));
     }

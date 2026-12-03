@@ -527,10 +527,8 @@ public class MetadataExtractorJob {
 
             if (!contentApprover.approve(bytes)) {
                 log.info(INVALID_PDF_HEADER_MSG);
-                // flagged on the record instead of incremented on a counter: the counting pass over
-                // the persisted records (ExtractionRecord.countPerPartition) reports it exactly
                 return handleException(new InvalidPdfException(INVALID_PDF_HEADER_MSG), documentId,
-                        EXTRACTED_METADATA_RECORD_ORIGIN_UNSPECIFIED, false).withInvalidPdfHeader();
+                        EXTRACTED_METADATA_RECORD_ORIGIN_UNSPECIFIED, true).withInvalidPdfHeader();
             }
 
             logProgress();
@@ -570,10 +568,11 @@ public class MetadataExtractorJob {
                 boolean writeMeta) {
             Fault fault = FaultUtils.exceptionToFault(documentId, e, null);
             if (writeMeta) {
-                // writing empty result alongside the fault
+                // writing empty result alongside the fault: the marker is what makes the cache skip
+                // this document on the following runs (the chain filters on cached meta ids)
                 return ExtractionRecord.ofMeta(createEmpty(documentId, extractedBy), fault);
             }
-            // no metadata was produced for this record (e.g. invalid PDF header)
+            // no metadata was produced for this record
             return ExtractionRecord.ofMeta(null, fault);
         }
 
