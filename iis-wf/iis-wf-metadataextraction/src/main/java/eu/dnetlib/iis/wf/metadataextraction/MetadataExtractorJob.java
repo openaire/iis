@@ -428,7 +428,8 @@ public class MetadataExtractorJob {
                 this.grobidClient = new GrobidClient(params.grobidServerUrl, params.grobidServerConnectionTimeout,
                         params.grobidServerReadTimeout, params.grobidServerThrottleSleepTime,
                         params.grobidServerMaxRetriesCount);
-                this.grobidServerVersion = StringUtils.isNotBlank(params.grobidServerVersion)
+                this.grobidServerVersion = StringUtils.isNotBlank(params.grobidServerVersion) 
+                        && !UNDEFINED.equals(params.grobidServerVersion.trim())
                         ? params.grobidServerVersion.trim()
                         : EXTRACTED_METADATA_RECORD_ORIGIN_GROBID;
             } else {
