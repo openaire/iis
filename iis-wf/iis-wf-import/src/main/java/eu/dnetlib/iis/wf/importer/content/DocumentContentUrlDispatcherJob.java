@@ -89,11 +89,8 @@ public class DocumentContentUrlDispatcherJob {
                 avroSaver.saveJavaRDD(portRdd, DocumentContentUrl.SCHEMA$,
                         params.outputRoot + "/" + port.name);
             }
-
-            if (params.outputReportPath != null) {
-                avroSaver.saveJavaRDD(sc.parallelize(reports).repartition(1), ReportEntry.SCHEMA$,
-                        params.outputReportPath);
-            }
+            avroSaver.saveJavaRDD(sc.parallelize(reports).repartition(1), ReportEntry.SCHEMA$,
+                    params.outputReportPath);
         }
     }
 

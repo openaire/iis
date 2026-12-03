@@ -128,10 +128,8 @@ public class MetadataExtractorJob {
                     params.outputRoot + "/" + params.outputNameFault);
             avroSaver.saveJavaRDD(result.transientFault, Fault.SCHEMA$,
                     params.outputRoot + "/" + params.outputNameTransientFault);
-            if (StringUtils.isNotBlank(params.outputReportPath)) {
-                avroSaver.saveJavaRDD(result.reports.repartition(1), ReportEntry.SCHEMA$,
-                        params.outputReportPath);
-            }
+            avroSaver.saveJavaRDD(result.reports.repartition(1), ReportEntry.SCHEMA$,
+                    params.outputReportPath);
         }
     }
 
