@@ -183,6 +183,15 @@
                                 <configuration>
                                     <shadedArtifactAttached>true</shadedArtifactAttached>
                                     <shadedClassifierName>uber</shadedClassifierName>
+                                    <!-- Classifier-only build: the main artifact stays the thin JAR, so its
+                                         published POM must keep every dependency. With the default (true) the
+                                         plugin installs/deploys a dependency-reduced POM instead, listing only
+                                         what was NOT shaded (for this module it hides 15 of the 22
+                                         dependencies: iis-wf-transformers, iis-schemas, hadoop-aws,
+                                         aws-java-sdk-bundle, the spark artifacts, cxf, spring-context, ...),
+                                         which silently breaks every module resolving the thin JAR from the
+                                         repository. -->
+                                    <createDependencyReducedPom>false</createDependencyReducedPom>
                                     <filters>
                                         <filter>
                                             <artifact>*:*</artifact>
