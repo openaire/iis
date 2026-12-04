@@ -1,7 +1,6 @@
 package eu.dnetlib.iis.wf.metadataextraction.pmc;
 
 import java.io.Serializable;
-import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -25,6 +24,7 @@ import com.google.common.collect.Lists;
 
 import eu.dnetlib.iis.audit.schemas.Fault;
 import eu.dnetlib.iis.common.fault.FaultUtils;
+import eu.dnetlib.iis.common.java.io.HdfsUtils;
 import eu.dnetlib.iis.common.report.ReportEntryFactory;
 import eu.dnetlib.iis.common.schemas.ReportEntry;
 import eu.dnetlib.iis.metadataextraction.schemas.DocumentText;
@@ -132,7 +132,10 @@ public class PmcMetadataIngesterJob {
 
         try (JavaSparkContext sc = eu.dnetlib.iis.common.spark.JavaSparkContextFactory
                 .withConfAndKryo(new org.apache.spark.SparkConf())) {
-            HdfsRemove.remove(sc, params.outputRoot);
+
+            HdfsUtils.remove(sc.hadoopConfiguration(), params.outputRoot);
+            HdfsUtils.remove(sc.hadoopConfiguration(), params.outputReportRootPath + 
+                    "/" + params.outputReportRelativePath);
 
             JavaRDD<DocumentText> input = avroLoader.loadJavaRDD(sc, params.input, DocumentText.class);
             IngestResult result = ingestText(input, params);
@@ -143,18 +146,9 @@ public class PmcMetadataIngesterJob {
             avroSaver.saveJavaRDD(result.fault, Fault.SCHEMA$,
                     params.outputRoot + "/" + params.outputNameFault);
 
-            if (StringUtils.isNotBlank(params.outputReportRootPath)) {
-                avroSaver.saveJavaRDD(sc.parallelize(reportEntries(result, params.reportPropertiesPrefix))
-                        .repartition(1), ReportEntry.SCHEMA$,
-                        params.outputReportRootPath + "/" + params.outputReportRelativePath);
-            }
-        }
-    }
-
-    /** Minimal indirection to keep the main method readable. */
-    private static final class HdfsRemove {
-        static void remove(JavaSparkContext sc, String path) throws java.io.IOException {
-            eu.dnetlib.iis.common.java.io.HdfsUtils.remove(sc.hadoopConfiguration(), path);
+            avroSaver.saveJavaRDD(sc.parallelize(reportEntries(result, params.reportPropertiesPrefix))
+                    .repartition(1), ReportEntry.SCHEMA$,
+                    params.outputReportRootPath + "/" + params.outputReportRelativePath);
         }
     }
 
