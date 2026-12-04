@@ -32,6 +32,7 @@ import eu.dnetlib.iis.importer.auxiliary.schemas.DocumentContentUrl;
 import eu.dnetlib.iis.metadataextraction.schemas.ExtractedDocumentMetadata;
 import eu.dnetlib.iis.wf.importer.content.DocumentContentUrlBasedImporterJob;
 import eu.dnetlib.iis.wf.importer.content.DocumentTextUrlBasedImporterJob;
+import eu.dnetlib.iis.wf.importer.content.RetrievalCounters;
 import eu.dnetlib.iis.wf.importer.content.RetrievedContent;
 import eu.dnetlib.iis.wf.importer.content.RetrievedText;
 import eu.dnetlib.iis.wf.metadataextraction.MetadataExtractorJob;
@@ -122,7 +123,7 @@ public class MetadataExtractionCacheChainJob {
                 log.info("input is empty, generating empty meta and fault datastores without touching the cache");
                 MetadataExtractorJob.ExtractionResult empty = MetadataExtractorJob.emptyResult(sc);
                 storeOutput(sc, params, empty.meta, empty.fault);
-                storeReports(sc, params, empty.reports, 0L);
+                storeReports(sc, params, sc.parallelize(zeroReports(params)), 0L);
                 return;
             }
 
@@ -222,7 +223,9 @@ public class MetadataExtractionCacheChainJob {
                 MetadataExtractorJob.ExtractionResult empty = MetadataExtractorJob.emptyResult(sc);
                 newMeta = empty.meta;
                 newFault = empty.fault;
-                reports = empty.reports;
+                // mode-aware zeros: the report of this branch must carry the keys of the selected
+                // mode (PMC ingestion + JATS retrieval counters instead of the PDF ones)
+                reports = sc.parallelize(zeroReports(params));
             }
 
             // cache update/create guarded by the lock manager
@@ -248,6 +251,30 @@ public class MetadataExtractionCacheChainJob {
     }
 
     //------------------------ PRIVATE --------------------------
+
+    /**
+     * Zero-valued report matching the key set the active execution mode produces.
+     *
+     * <p>Used when nothing is processed: empty input, every document already cached, or metadata
+     * extraction disabled. Reporting explicit zeros for the keys of the <i>selected</i> mode keeps the
+     * merged report complete and mode-consistent -- a PMC run used to emit PDF-only keys, leaving
+     * {@code import.ingestPmc.*} and {@code import.contents.jats.*} absent, which consumers read as
+     * "no data" rather than zero.</p>
+     */
+    static List<ReportEntry> zeroReports(Params params) {
+        RetrievalCounters noRetrievals = new RetrievalCounters();
+        List<ReportEntry> entries = new ArrayList<>();
+        if (params.isPmcMode()) {
+            entries.addAll(DocumentTextUrlBasedImporterJob.reportEntries(noRetrievals,
+                    params.contentReportPropertiesPrefix));
+            entries.addAll(PmcMetadataIngesterJob.reportEntries(0L, 0L, params.reportPropertiesPrefix));
+        } else {
+            entries.addAll(MetadataExtractorJob.zeroReportEntries());
+            entries.addAll(DocumentContentUrlBasedImporterJob.reportEntries(noRetrievals,
+                    params.contentReportPropertiesPrefix));
+        }
+        return entries;
+    }
 
     private static void storeOutput(JavaSparkContext sc, Params params,
             JavaRDD<ExtractedDocumentMetadata> meta, JavaRDD<Fault> fault) {

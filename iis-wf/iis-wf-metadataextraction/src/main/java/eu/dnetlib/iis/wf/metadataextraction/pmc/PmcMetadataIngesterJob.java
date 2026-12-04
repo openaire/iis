@@ -119,11 +119,19 @@ public class PmcMetadataIngesterJob {
 
     /** Report entries of a completed ingestion. */
     public static List<ReportEntry> reportEntries(IngestResult result, String prefix) {
+        return reportEntries(result.metaCount, result.faultCount, prefix);
+    }
+
+    /**
+     * Report entries for the given counters, so a caller can report the same keys for a run that
+     * produced nothing (zeroes) as for a run that produced records.
+     */
+    public static List<ReportEntry> reportEntries(long metaCount, long faultCount, String prefix) {
         return Lists.newArrayList(
                 ReportEntryFactory.createCounterReportEntry(prefix + ".processed.docMetadata",
-                        result.metaCount),
+                        metaCount),
                 ReportEntryFactory.createCounterReportEntry(prefix + ".processed.fault",
-                        result.faultCount));
+                        faultCount));
     }
 
     public static void main(String[] args) throws Exception {

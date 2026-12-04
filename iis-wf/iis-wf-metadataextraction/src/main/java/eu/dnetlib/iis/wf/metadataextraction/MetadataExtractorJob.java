@@ -9,6 +9,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
@@ -212,16 +213,25 @@ public class MetadataExtractorJob {
     }
 
     /**
+     * Zero-valued extraction report entries ({@code import.metadataExtraction.processed.*}), e.g. for
+     * a run that processed nothing. The keys are the PDF/Grobid ones by construction: the PMC path
+     * reports through {@code PmcMetadataIngesterJob}.
+     */
+    public static List<ReportEntry> zeroReportEntries() {
+        return Lists.newArrayList(
+                ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_DOC_METADATA, 0L),
+                ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_FAULT_TOTAL, 0L),
+                ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_TRANSIENT_ERROR, 0L),
+                ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_FAULT_INVALID_PDF, 0L));
+    }
+
+    /**
      * Builds a "nothing was processed" extraction result (all counters zero) used when the
      * extraction phase is deliberately skipped (e.g. metadata extraction disabled in the cache
      * chain or empty input).
      */
     public static ExtractionResult emptyResult(JavaSparkContext sc) {
-        JavaRDD<ReportEntry> reports = sc.parallelize(Lists.newArrayList(
-                ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_DOC_METADATA, 0L),
-                ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_FAULT_TOTAL, 0L),
-                ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_TRANSIENT_ERROR, 0L),
-                ReportEntryFactory.createCounterReportEntry(REPORT_KEY_PROCESSED_FAULT_INVALID_PDF, 0L)));
+        JavaRDD<ReportEntry> reports = sc.parallelize(zeroReportEntries());
         return new ExtractionResult(sc.emptyRDD(), sc.emptyRDD(), sc.emptyRDD(), reports, 0L, 0L, 0L,
                 new RetrievalCounters());
     }
