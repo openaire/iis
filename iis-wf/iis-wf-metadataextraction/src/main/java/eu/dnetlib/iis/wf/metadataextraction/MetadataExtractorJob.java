@@ -16,9 +16,11 @@ import java.util.Set;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.log4j.Logger;
 import org.apache.spark.SparkConf;
+import org.apache.spark.TaskContext;
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.storage.StorageLevel;
+import org.apache.spark.util.TaskCompletionListener;
 import org.apache.zookeeper.server.ByteBufferInputStream;
 import org.jdom.Document;
 import org.jdom.Element;
@@ -432,6 +434,7 @@ public class MetadataExtractorJob {
                         && !UNDEFINED.equals(params.grobidServerVersion.trim())
                         ? params.grobidServerVersion.trim()
                         : EXTRACTED_METADATA_RECORD_ORIGIN_GROBID;
+                registerClientCleanupOnTaskCompletion(this.grobidClient);
             } else {
                 log.info("enabling metadata extraction relying on CERMINE");
                 this.grobidClient = null;
@@ -556,6 +559,32 @@ public class MetadataExtractorJob {
                 handleProcessingTime(System.currentTimeMillis() - startTime, documentId, false);
                 return handleException(e, documentId, extractedBy, true);
             }
+        }
+
+        /**
+         * Closes the Grobid client when the current Spark task finishes, whatever the outcome.
+         *
+         * <p>The normal path already closes it in {@link #close()} once the partition is exhausted,
+         * but a task that fails or is cancelled mid-partition never gets there -- and executors are
+         * reused across partitions, so the client's HTTP connection pool would accumulate. Closing
+         * twice is harmless.</p>
+         */
+        private void registerClientCleanupOnTaskCompletion(GrobidClient client) {
+            TaskContext taskContext = TaskContext.get();
+            if (taskContext == null) {
+                // not running inside a Spark task (driver-side use, e.g. unit tests)
+                return;
+            }
+            taskContext.addTaskCompletionListener(new TaskCompletionListener() {
+                @Override
+                public void onTaskCompletion(TaskContext context) {
+                    try {
+                        client.close();
+                    } catch (Exception e) {
+                        log.warn("unable to close grobid client", e);
+                    }
+                }
+            });
         }
 
         private ExtractionRecord handleSuccess(ExtractedDocumentMetadata meta, long startTime, String documentId) {

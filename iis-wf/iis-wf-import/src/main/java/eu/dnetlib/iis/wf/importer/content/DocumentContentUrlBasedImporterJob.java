@@ -12,8 +12,10 @@ import java.util.NoSuchElementException;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.log4j.Logger;
 import org.apache.spark.SparkConf;
+import org.apache.spark.TaskContext;
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
+import org.apache.spark.util.TaskCompletionListener;
 
 import com.beust.jcommander.JCommander;
 import com.beust.jcommander.Parameter;
@@ -170,7 +172,34 @@ public class DocumentContentUrlBasedImporterJob {
         if (isDefined(params.objectstoreS3KeystoreLocation)) {
             conf.set("hadoop.security.credential.provider.path", params.objectstoreS3KeystoreLocation);
         }
-        return new ContentRetrievalContext(conf);
+        ContentRetrievalContext retrievalContext = new ContentRetrievalContext(conf);
+        registerCleanupOnTaskCompletion(retrievalContext);
+        return retrievalContext;
+    }
+
+    /**
+     * Releases the retrieval context when the current Spark task finishes -- on success, failure and
+     * cancellation alike.
+     *
+     * <p>Each partition builds its own {@link ContentRetrievalContext} and therefore its own
+     * {@code AmazonS3Client} (HTTP connection pool plus an idle-connection reaper thread). Executors
+     * are reused across partitions, so without this the clients of every finished partition would
+     * accumulate in the executor JVM and eventually exhaust threads and sockets.</p>
+     *
+     * <p>No-op outside a Spark task (driver-side use, e.g. unit tests): there is no task to hook
+     * into, and the JVM exit owns the context anyway.</p>
+     */
+    static void registerCleanupOnTaskCompletion(ContentRetrievalContext retrievalContext) {
+        TaskContext taskContext = TaskContext.get();
+        if (taskContext == null) {
+            return;
+        }
+        taskContext.addTaskCompletionListener(new TaskCompletionListener() {
+            @Override
+            public void onTaskCompletion(TaskContext context) {
+                retrievalContext.close();
+            }
+        });
     }
 
     private static boolean isDefined(String value) {
