@@ -69,6 +69,24 @@
 			<version>${project.version}</version>
 		</dependency>
 
+		<!-- AWS SDK v1 (s3:// content urls) MUST be declared here, not inherited transitively from
+		     iis-wf-import. MetadataExtractionCacheChainJob *executes* the import code inside its own
+		     JVM (DocumentContentUrlBasedImporterJob / DocumentTextUrlBasedImporterJob import the
+		     content bytes in-process, the Oozie 'prefetched' step folded into the cache chain), so
+		     the shaded uber JAR has to be self-contained: the spark image ships only AWS SDK v2
+		     (via hadoop-aws).
+		     Relying on the transitive dependency is what broke: a build that resolves the sibling
+		     from the local repository uses the *installed* POM, so a stale
+		     iis-wf-import-<version>.pom silently drops the dependency, the shade plugin then has
+		     nothing to bundle and the job dies at runtime with
+		       NoClassDefFoundError: com/amazonaws/auth/AWSCredentialsProvider
+		     at DocumentContentUrlBasedImporterJob.createRetrievalContext(...).
+		     Keep in sync with the same dependency in iis-wf-import/pom.xml. -->
+		<dependency>
+			<groupId>com.amazonaws</groupId>
+			<artifactId>aws-java-sdk-bundle</artifactId>
+		</dependency>
+
         <dependency>
             <groupId>eu.dnetlib.iis</groupId>
             <artifactId>iis-wf-report</artifactId>
@@ -139,7 +157,127 @@
 		<dependency>
             <groupId>org.apache.httpcomponents</groupId>
             <artifactId>httpmime</artifactId>
+            <!-- The root dependencyManagement pins httpclient/httpcore/httpmime to 'provided',
+                 which is right for httpclient/httpcore (Hadoop ships both) but NOT for httpmime:
+                 neither Hadoop nor the spark image provides it, so GrobidClient failed with
+                 NoClassDefFoundError: org/apache/http/entity/mime/MultipartEntityBuilder once the
+                 shaded uber JAR dropped it. Forcing compile scope keeps httpmime in the uber JAR
+                 while httpclient/httpcore stay provided (their versions are not shadowed). -->
+            <scope>compile</scope>
+        </dependency>
+
+        <!-- Spark dependencies: required by the Spark ports of the metadata extraction
+             MapReduce jobs (MetadataExtractorJob) and by the cache managing job
+             (MetadataExtractionCacheChainJob) replacing the Oozie cache workflows. -->
+        <dependency>
+            <groupId>org.apache.spark</groupId>
+            <artifactId>spark-core_${scala.binary.version}</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.apache.spark</groupId>
+            <artifactId>spark-sql_${scala.binary.version}</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>pl.edu.icm.spark-utils</groupId>
+            <artifactId>spark-utils_${scala.binary.version}</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.apache.spark</groupId>
+            <artifactId>spark-avro_${scala.binary.version}</artifactId>
         </dependency>
 	</dependencies>
 
+    <profiles>
+        <profile>
+            <!--
+                Builds the shaded uber JAR consumed by the Airflow DAGs via the JAR_* params.
+                Build command: mvn package -Pshade-uber-jar
+                Produces: iis-wf-metadataextraction-<version>-uber.jar
+            -->
+            <id>shade-uber-jar</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-shade-plugin</artifactId>
+                        <version>3.5.1</version>
+                        <executions>
+                            <execution>
+                                <id>shade-uber-jar</id>
+                                <phase>package</phase>
+                                <goals>
+                                    <goal>shade</goal>
+                                </goals>
+                                <configuration>
+                                    <shadedArtifactAttached>true</shadedArtifactAttached>
+                                    <shadedClassifierName>uber</shadedClassifierName>
+                                    <!-- Classifier-only build: the main artifact stays the thin JAR, so its
+                                         published POM must keep every dependency. With the default (true) the
+                                         plugin installs/deploys a dependency-reduced POM instead, which breaks
+                                         every module resolving the thin JAR from the repository. -->
+                                    <createDependencyReducedPom>false</createDependencyReducedPom>
+                                    <filters>
+                                        <filter>
+                                            <artifact>*:*</artifact>
+                                            <excludes>
+                                                <exclude>META-INF/*.SF</exclude>
+                                                <exclude>META-INF/*.DSA</exclude>
+                                                <exclude>META-INF/*.RSA</exclude>
+                                                <!-- AWS SDK v2 service models (~1.6 GB raw); unused by the IIS jobs -->
+                                                <exclude>models/*.json</exclude>
+                                            </excludes>
+                                        </filter>
+                                        <!-- AWS SDK v2 and the S3 analytics accelerator are not used by the IIS code
+                                             and are provided by the cluster's hadoop-aws, so they are excluded to keep
+                                             the uber JAR small. -->
+                                        <filter>
+                                            <artifact>software.amazon.awssdk:*</artifact>
+                                            <excludes>
+                                                <exclude>**</exclude>
+                                            </excludes>
+                                        </filter>
+                                        <filter>
+                                            <artifact>software.amazon.s3.analyticsaccelerator:*</artifact>
+                                            <excludes>
+                                                <exclude>**</exclude>
+                                            </excludes>
+                                        </filter>
+                                        <!-- AWS SDK v1 (com.amazonaws:*) MUST NOT be excluded any more.
+                                             MetadataExtractionCacheChainJob now performs the content retrieval
+                                             itself: it filters out the already cached ids and then calls
+                                             DocumentContentUrlBasedImporterJob.importContent(...) in-process for
+                                             the remaining subset (the Oozie 'prefetched' step folded into the
+                                             cache chain). That path needs AWSCredentialsProvider /
+                                             AmazonS3Client for s3:// urls, and the spark image provides only
+                                             AWS SDK v2 (bundled with hadoop-aws), so the client must ship here:
+                                             without it the job dies with
+                                               NoClassDefFoundError: com/amazonaws/auth/AWSCredentialsProvider
+                                             at DocumentContentUrlBasedImporterJob.createRetrievalContext(...).
+                                             AWS SDK v2 + the S3 analytics accelerator stay excluded (see above). -->
+                                    </filters>
+                                    <transformers>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                            <mainClass>eu.dnetlib.iis.wf.metadataextraction.MetadataExtractorJob</mainClass>
+                                        </transformer>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.AppendingTransformer">
+                                            <resource>META-INF/spring.handlers</resource>
+                                        </transformer>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.AppendingTransformer">
+                                            <resource>META-INF/spring.schemas</resource>
+                                        </transformer>
+                                    </transformers>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
+
 </project>
+
