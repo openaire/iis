@@ -3,11 +3,11 @@ drop table if exists grants;
 create temp table jsoninp as select * from stdinput();
 update jsoninp set c1=regexpr('"jsonextrainfo":\s*"{}"',c1,'"jsonextrainfo":"{\"dossiernr\":\"\",\"NWOgebied\":\"\"}"');
 create table grants as select acronym,
-     case when fundingclass1 = "HRZZ" and regexprmatches("\w{1,3}\-\d{2,4}\-\d{2,4}\-\d{4}",grantid) then grantid,
+     case when fundingclass1 = "HRZZ" and regexprmatches("\w{1,3}\-\d{2,4}\-\d{2,4}\-\d{4}",grantid) then grantid
           when fundingclass1 = "HFRI" and regexprmatches('^1η ΔΕΠ_', grantid) then 'DEP:1'
           when fundingclass1 = "HFRI" and regexprmatches('^2η ΔΕΠ_', grantid) then 'DEP:2'
           when fundingclass1 = "HFRI" and regexprmatches('^1η ΜΔ_',  grantid) then 'MD:1'
-          when fundingclass1 = "HFRI" and regexprmatches('^2η ΜΔ_',  grantid) then 'MD:2'
+          when fundingclass1 = "HFRI" and (regexprmatches('^2η ΜΔ_', grantid) or id like '%ΜΔ2-%') then 'MD:2'
           when fundingclass1 = "HFRI" and regexprmatches('^1η ΥΔ_',  grantid) then 'YD:1'
           when fundingclass1 = "HFRI" and regexprmatches('^2η ΥΔ_',  grantid) then 'YD:2'
           when fundingclass1 = "HFRI" and regexprmatches('^1821_',   grantid) then '1821:0'
@@ -90,21 +90,21 @@ update grants set normalizedacro =
         and s.cat = substr(grants.normalizedacro, 1, instr(grants.normalizedacro, ':') - 1)
     ) then
       case normalizedacro
-        when 'DEP:1' then '(?:fm17|(?:1st|first|1η)\s+.{0,15}(?:call|προκήρυξη).{0,80}(?:faculty|academic staff|δεπ)|(?:faculty|δεπ).{0,60}equipment)'
-        when 'DEP:2' then '(?:2nd|second|2η)\s+.{0,15}(?:call|προκήρυξη).{0,80}(?:faculty|academic staff|δεπ)'
-        when 'MD:1'  then '(?:1st|first|1η)\s+.{0,15}(?:call|προκήρυξη).{0,80}(?:post[\s-]?doc|μεταδιδακτορ)'
-        when 'MD:2'  then '(?:2nd|second|2η)\s+.{0,15}(?:call|προκήρυξη).{0,80}(?:post[\s-]?doc|μεταδιδακτορ)'
-        when 'YD:1'  then '(?:1st|first|1η)\s+.{0,15}(?:call|προκήρυξη).{0,80}(?:phd|ph\.d|(?<!post-)(?<!post )(?<!post)doctoral|fellowship|scholarship|υποψήφιων διδακτόρων|υποτροφ)'
-        when 'YD:2'  then '(?:2nd|second|2η)\s+.{0,15}(?:call|προκήρυξη).{0,80}(?:phd|ph\.d|(?<!post-)(?<!post )(?<!post)doctoral|fellowship|scholarship|υποψήφιων διδακτόρων|υποτροφ)'
+        when 'DEP:1' then '(?:\bfm17|\b(?:1st|first|1[ηο]ς?)\b.{0,80}\b(?:faculty|academic staff|δεπ)\b|\b(?:faculty|δεπ)\b.{0,80}\b(?:equipment|εξοπλισμ))'
+        when 'DEP:2' then '\b(?:2nd|second|2[ηο]ς?)\b.{0,80}\b(?:faculty|academic staff|δεπ)\b'
+        when 'MD:1'  then '\b(?:1st|first|1[ηο]ς?)\b.{0,80}\b(?:post[\s-]?doc|μεταδιδακτορ|μδ\b)'
+        when 'MD:2'  then '(?:\b(?:2nd|second|2[ηο]ς?)\b.{0,80}\b(?:post[\s-]?doc|μεταδιδακτορ|μδ\b)|\bμδ2\b)'
+        when 'YD:1'  then '\b(?:1st|first|1[ηο]ς?)\b.{0,80}(?:\bph\.?ds?\b|(?<!post[- ])\bdoctoral\b|\bfellowships?\b|\bscholarships?\b|\bδιδακτ[όο]ρ|\bυποτροφ|\bυδ\b)'
+        when 'YD:2'  then '\b(?:2nd|second|2[ηο]ς?)\b.{0,80}(?:\bph\.?ds?\b|(?<!post[- ])\bdoctoral\b|\bfellowships?\b|\bscholarships?\b|\bδιδακτ[όο]ρ|\bυποτροφ|\bυδ\b)'
         else '_^'
       end
     else
       case substr(normalizedacro, 1, instr(normalizedacro, ':') - 1)
-        when 'DEP'    then '(?:fm17|faculty|academic staff|μελ[ώω]ν\s+δεπ|(?:^|[\s(,.;:])δεπ(?:[\s),.;:]|$))'
-        when 'MD'     then '(?:post[\s-]?doc|μεταδιδακτορ)'
-        when 'YD'     then '(?:phd|ph\.d|(?<!post-)(?<!post )(?<!post)doctoral|fellowship|scholarship|υποψήφιων διδακτόρων|υποτροφ)'
-        when '1821'   then '(?:\b1821\b|200\s+years|greek\s+revolution|ελληνικ[ήη]ς?\s+επανάσταση)'
-        when 'KOMVOI' then '(?:dissemination\s+hub|research.{0,20}hub|knowledge\s+hub|κόμβ[οω])'
+        when 'DEP'    then '(?:\bfm17|\b(?:faculty|academic staff|δεπ)\b)'
+        when 'MD'     then '\b(?:post[\s-]?doc|μεταδιδακτορ|μδ2?\b)'
+        when 'YD'     then '(?:\bph\.?ds?\b|(?<!post[- ])\bdoctoral\b|\bfellowships?\b|\bscholarships?\b|\bδιδακτ[όο]ρ|\bυποτροφ|\bυδ\b)'
+        when '1821'   then '\b(?:1821\b|200\s+years\b|revolution\b|επαν[άα]στασ)'
+        when 'KOMVOI' then '\b(?:hubs?\b|κ[όο]μβ[οω])'
         when 'ERC'    then '\berc\b'
         else '_^'
       end
