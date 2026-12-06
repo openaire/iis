@@ -3,7 +3,17 @@ drop table if exists grants;
 create temp table jsoninp as select * from stdinput();
 update jsoninp set c1=regexpr('"jsonextrainfo":\s*"{}"',c1,'"jsonextrainfo":"{\"dossiernr\":\"\",\"NWOgebied\":\"\"}"');
 create table grants as select acronym,
-     case when fundingclass1 = "HRZZ" and regexprmatches("\w{1,3}\-\d{2,4}\-\d{2,4}\-\d{4}",grantid) then grantid 
+     case when fundingclass1 = "HRZZ" and regexprmatches("\w{1,3}\-\d{2,4}\-\d{2,4}\-\d{4}",grantid) then grantid,
+          when fundingclass1 = "HFRI" and regexprmatches('^1η ΔΕΠ_', grantid) then 'DEP:1'
+          when fundingclass1 = "HFRI" and regexprmatches('^2η ΔΕΠ_', grantid) then 'DEP:2'
+          when fundingclass1 = "HFRI" and regexprmatches('^1η ΜΔ_',  grantid) then 'MD:1'
+          when fundingclass1 = "HFRI" and regexprmatches('^2η ΜΔ_',  grantid) then 'MD:2'
+          when fundingclass1 = "HFRI" and regexprmatches('^1η ΥΔ_',  grantid) then 'YD:1'
+          when fundingclass1 = "HFRI" and regexprmatches('^2η ΥΔ_',  grantid) then 'YD:2'
+          when fundingclass1 = "HFRI" and regexprmatches('^1821_',   grantid) then '1821:0'
+          when fundingclass1 = "HFRI" and regexprmatches('^Κόμβοι_', grantid) then 'KOMVOI:0'
+          when fundingclass1 = "HFRI" and regexprmatches('^ERC_',    grantid) then 'ERC:0'
+          when fundingclass1 = "HFRI" then 'OTHER:0'
          else normalizedacro end as normalizedacro,
      case when fundingclass1="FCT" then regexpr("\s",acronym,"")
           when fundingclass1 = "HRZZ" and regexprmatches("\w{1,3}\-\d{2,4}\-\d{2,4}\-\d{4}",grantid) then regexpr("(\d{4})$",grantid)
@@ -11,6 +21,7 @@ create table grants as select acronym,
           when fundingclass1 = "INNOVIRIS" and grantid like "%anticipate%" then regexpr("\-ANTICIPATE\-",grantid,"-")
           when fundingclass1 = "INNOVIRIS" and grantid like "%attract%" then regexpr("\-ATTRACT\-",grantid,"-") 
           when fundingclass1 = "INNOVIRIS" and grantid not like "%anticipate%" and grantid not like "%attract%" then regexpr("\s",grantid,"-")
+          when fundingclass1 = "HFRI" and regexprmatches('(?:^|_)\d{2,5}$', grantid) then regexpr('(\d{2,5})$', grantid)
           when fundingclass1 = "DFG" then case when lower(regexpr("\/(.+)",grantid)) is not null
                                                 then comprspaces(lower(regexpr("\/(.+)",grantid)))
                                                 else grantid end
@@ -53,6 +64,54 @@ from grants where fundingclass1="FWF";
 delete from grants where length(grantid)<4 and fundingclass1="FWF";
 delete from grants where cast(grantid as int) between 1950 and 2030 and fundingclass1 = "HRZZ";
 
+
+update grants set normalizedacro = 'unknown'
+where fundingclass1 = "HFRI"
+  and grantid not in (
+    select grantid from grants
+    where fundingclass1 = "HFRI" and grantid is not null
+    group by grantid having count(distinct id) > 1
+  );
+
+
+create temp table hfri_same_cat as
+select grantid, substr(normalizedacro, 1, instr(normalizedacro, ':') - 1) as cat
+from grants
+where fundingclass1 = "HFRI" and normalizedacro != 'unknown'
+group by grantid, cat
+having count(distinct id) > 1;
+
+
+update grants set normalizedacro =
+  case
+    when exists (
+      select 1 from hfri_same_cat s
+      where s.grantid = grants.grantid
+        and s.cat = substr(grants.normalizedacro, 1, instr(grants.normalizedacro, ':') - 1)
+    ) then
+      case normalizedacro
+        when 'DEP:1' then '(?:fm17|(?:1st|first|1η)\s+.{0,15}(?:call|προκήρυξη).{0,80}(?:faculty|academic staff|δεπ)|(?:faculty|δεπ).{0,60}equipment)'
+        when 'DEP:2' then '(?:2nd|second|2η)\s+.{0,15}(?:call|προκήρυξη).{0,80}(?:faculty|academic staff|δεπ)'
+        when 'MD:1'  then '(?:1st|first|1η)\s+.{0,15}(?:call|προκήρυξη).{0,80}(?:post[\s-]?doc|μεταδιδακτορ)'
+        when 'MD:2'  then '(?:2nd|second|2η)\s+.{0,15}(?:call|προκήρυξη).{0,80}(?:post[\s-]?doc|μεταδιδακτορ)'
+        when 'YD:1'  then '(?:1st|first|1η)\s+.{0,15}(?:call|προκήρυξη).{0,80}(?:phd|ph\.d|(?<!post-)(?<!post )(?<!post)doctoral|fellowship|scholarship|υποψήφιων διδακτόρων|υποτροφ)'
+        when 'YD:2'  then '(?:2nd|second|2η)\s+.{0,15}(?:call|προκήρυξη).{0,80}(?:phd|ph\.d|(?<!post-)(?<!post )(?<!post)doctoral|fellowship|scholarship|υποψήφιων διδακτόρων|υποτροφ)'
+        else '_^'
+      end
+    else
+      case substr(normalizedacro, 1, instr(normalizedacro, ':') - 1)
+        when 'DEP'    then '(?:fm17|faculty|academic staff|μελ[ώω]ν\s+δεπ|(?:^|[\s(,.;:])δεπ(?:[\s),.;:]|$))'
+        when 'MD'     then '(?:post[\s-]?doc|μεταδιδακτορ)'
+        when 'YD'     then '(?:phd|ph\.d|(?<!post-)(?<!post )(?<!post)doctoral|fellowship|scholarship|υποψήφιων διδακτόρων|υποτροφ)'
+        when '1821'   then '(?:\b1821\b|200\s+years|greek\s+revolution|ελληνικ[ήη]ς?\s+επανάσταση)'
+        when 'KOMVOI' then '(?:dissemination\s+hub|research.{0,20}hub|knowledge\s+hub|κόμβ[οω])'
+        when 'ERC'    then '\berc\b'
+        else '_^'
+      end
+  end
+where fundingclass1 = "HFRI" and normalizedacro != 'unknown';
+
+drop table hfri_same_cat;
 
 create index grants_index on grants (grantid,normalizedacro,acronym,fundingClass1,fundingClass2,id,nwo_opt2);
 create index grants2_index on grants(nwo_opt1,acronym,fundingClass1,fundingClass2,id,nwo_opt2);
