@@ -5,6 +5,7 @@ import static eu.dnetlib.iis.common.spark.SparkSessionSupport.runWithSparkSessio
 import java.io.Serializable;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
@@ -25,6 +26,7 @@ import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.api.java.function.PairFlatMapFunction;
 import org.apache.spark.api.java.function.PairFunction;
 import org.apache.spark.sql.Dataset;
+import org.apache.spark.sql.Encoders;
 import org.apache.spark.sql.Row;
 import org.apache.spark.storage.StorageLevel;
 
@@ -135,6 +137,8 @@ public class JsonReferenceParserJob {
      */
     private static final byte CACHED_FAULT_MARKER = 2;
 
+    private static final byte INPUT_DOCUMENT_MARKER = 4;
+
     /**
      * Storage level used for the RDDs consumed by multiple actions of this job. Both the documents
      * and the faults may be as large as the whole dataset, so they are persisted on disk only:
@@ -183,13 +187,13 @@ public class JsonReferenceParserJob {
 
             // each input JSON record is identified by the 'id' field which is also the
             // ExtractedDocumentMetadata#id of the document the reference belongs to
-            JavaPairRDD<CharSequence, Row> inputRowsByDocId = jsonDf.toJavaRDD().flatMapToPair(row -> {
+            JavaPairRDD<String, Row> inputRowsByDocId = jsonDf.toJavaRDD().flatMapToPair(row -> {
                 String documentId = extractDocumentId(row);
                 if (documentId == null) {
                     log.warn("skipping input record without 'id' field");
-                    return Collections.<Tuple2<CharSequence, Row>>emptyList().iterator();
+                    return Collections.<Tuple2<String, Row>>emptyList().iterator();
                 }
-                return Collections.singletonList(new Tuple2<CharSequence, Row>(documentId, row)).iterator();
+                return Collections.singletonList(new Tuple2<>(documentId, row)).iterator();
             });
 
             // ----------------------------- CURRENT CACHE CONTENTS -----------------------------
@@ -203,52 +207,58 @@ public class JsonReferenceParserJob {
 
             // ----------------------------- INPUT MATCHED WITH CACHE CONTENTS -----------------------------
 
-            // All the input records sharing the same id are grouped together with the cache contents
-            // in a single shuffle. Only identifiers travel through it: neither the cached documents
-            // (holding all the references parsed by the previous runs) nor the faults (embedding the
-            // failure details) are shipped to match the input against the cache - plain markers are
-            // used instead.
-            JavaPairRDD<CharSequence, Tuple3<Iterable<Row>, Iterable<Byte>, Iterable<Byte>>> inputGroupedWithCache =
-                    inputRowsByDocId.cogroup(
-                            cachedDocuments.mapToPair(
-                                    x -> new Tuple2<CharSequence, Byte>(x.getId(), CACHED_DOCUMENT_MARKER)),
-                            cachedFaults.mapToPair(
-                                    x -> new Tuple2<CharSequence, Byte>(x.getInputObjectId(), CACHED_FAULT_MARKER)));
+            JavaRDD<Row> rowsToBeProcessed;
+            JavaRDD<ExtractedDocumentMetadata> documentsReturnedFromCache;
+            Tuple3<Long, Long, Long> cacheCounters;
+            if (CacheMetadataManagingProcess.UNDEFINED.equals(existingCacheId)) {
+                // A first run has no cache to match: parse directly from the input partitions.
+                rowsToBeProcessed = inputRowsByDocId.values();
+                documentsReturnedFromCache = cachedDocuments;
+                cacheCounters = new Tuple3<>(0L, 0L, 0L);
+            } else {
+                JavaPairRDD<String, Byte> cacheMarkers = cachedDocuments
+                        .mapToPair(x -> new Tuple2<>(asString(x.getId()), CACHED_DOCUMENT_MARKER))
+                        .union(cachedFaults.mapToPair(
+                                x -> new Tuple2<>(asString(x.getInputObjectId()), CACHED_FAULT_MARKER)));
 
-            // documents to be processed: the ones having neither a cached document nor a cached fault
-            JavaRDD<Row> rowsToBeProcessed = inputGroupedWithCache
-                    .filter(x -> !x._2()._2().iterator().hasNext() && !x._2()._3().iterator().hasNext())
-                    .flatMap(x -> x._2()._1().iterator());
+                // Count one set of flags per identifier, without shuffling or grouping JSON rows.
+                JavaPairRDD<String, Byte> inputAndCacheMarkers = inputRowsByDocId
+                        .mapValues(row -> INPUT_DOCUMENT_MARKER)
+                        .union(cacheMarkers)
+                        .reduceByKey((a, b) -> (byte) (a | b));
+                cacheCounters = inputAndCacheMarkers.values()
+                        .map(JsonReferenceParserJob::countCacheEntries)
+                        .fold(new Tuple3<>(0L, 0L, 0L),
+                                (a, b) -> new Tuple3<>(a._1() + b._1(), a._2() + b._2(), a._3() + b._3()));
 
-            // ids of the documents present in this run's input and already cached: they are not parsed
-            // again and only their cached version is written at the output
-            JavaRDD<CharSequence> documentIdsReturnedFromCache = inputGroupedWithCache
-                    .filter(x -> x._2()._1().iterator().hasNext() && x._2()._2().iterator().hasNext())
-                    .keys();
+                // A left anti-join tests cache membership without collecting all references of a
+                // document into an in-memory cogroup while the slow parser consumes its rows.
+                if (Arrays.asList(jsonDf.columns()).contains("id")) {
+                    Dataset<Row> validInput = spark.createDataFrame(inputRowsByDocId.values(), jsonDf.schema());
+                    Dataset<Row> cacheIds = spark.createDataset(cacheMarkers.keys().rdd(), Encoders.STRING())
+                            .toDF("cachedId");
+                    rowsToBeProcessed = validInput.join(cacheIds,
+                            validInput.col("id").cast("string").equalTo(cacheIds.col("cachedId")), "left_anti")
+                            .javaRDD();
+                } else {
+                    rowsToBeProcessed = sc.emptyRDD();
+                }
 
-            // (documents returned from cache, faults returned from cache, cache entries pointing at
-            // documents which are not a part of this run's input) - all the counter values are
-            // computed within a single action (fold is used instead of reduce as the cache may leave
-            // nothing to be counted)
-            Tuple3<Long, Long, Long> cacheCounters = inputGroupedWithCache
-                    .map(x -> countCacheEntries(x._2()))
-                    .fold(new Tuple3<>(0L, 0L, 0L),
-                            (a, b) -> new Tuple3<>(a._1() + b._1(), a._2() + b._2(), a._3() + b._3()));
-
-            Tuple2<Long, Long> cacheHitCounts = new Tuple2<>(cacheCounters._1(), cacheCounters._2());
-
-            // When the cache holds no entry for the documents outside of this run's input, the whole
-            // cache applies to the current input and the cached documents are returned at the output
-            // as-is, without matching them against the input by identifier (which would mean
-            // shuffling the entire cache contents).
-            JavaRDD<ExtractedDocumentMetadata> documentsReturnedFromCache = cacheCounters._3() == 0
-                    ? cachedDocuments
-                    : cachedDocuments
-                            .mapToPair(x -> new Tuple2<CharSequence, ExtractedDocumentMetadata>(x.getId(), x))
+                if (cacheCounters._3() == 0) {
+                    documentsReturnedFromCache = cachedDocuments;
+                } else {
+                    JavaRDD<String> documentIdsReturnedFromCache = inputAndCacheMarkers
+                            .filter(x -> hasMarker(x._2(), INPUT_DOCUMENT_MARKER)
+                                    && hasMarker(x._2(), CACHED_DOCUMENT_MARKER))
+                            .keys();
+                    documentsReturnedFromCache = cachedDocuments
+                            .mapToPair(x -> new Tuple2<>(asString(x.getId()), x))
                             .join(documentIdsReturnedFromCache.mapToPair(
-                                    id -> new Tuple2<CharSequence, Byte>(id, CACHED_DOCUMENT_MARKER)))
+                                    id -> new Tuple2<>(id, CACHED_DOCUMENT_MARKER)))
                             .values()
                             .map(x -> x._1());
+                }
+            }
 
             // ----------------------------- PARSING -----------------------------
 
@@ -312,7 +322,7 @@ public class JsonReferenceParserJob {
                     // notice: we do not propagate faults from cache, only new faults are written
                     parsingFaults,
                     generateReportEntries(sc, outputCounts._1(), outputCounts._2(),
-                            cacheHitCounts._1() + cacheHitCounts._2(),
+                            cacheCounters._1() + cacheCounters._2(),
                             parsedCounts._1() + parsedCounts._2(), parsedCounts._2()),
                     new OutputPaths(params), params.numberOfEmittedFiles);
         });
@@ -337,11 +347,10 @@ public class JsonReferenceParserJob {
      * taken into account when counting the cache hits - cache entries pointing at documents which
      * are not a part of this run's input are counted separately.
      */
-    private static Tuple3<Long, Long, Long> countCacheEntries(
-            Tuple3<Iterable<Row>, Iterable<Byte>, Iterable<Byte>> documentWithCache) {
-        boolean presentInInput = documentWithCache._1().iterator().hasNext();
-        boolean cachedDocument = documentWithCache._2().iterator().hasNext();
-        boolean cachedFault = documentWithCache._3().iterator().hasNext();
+    private static Tuple3<Long, Long, Long> countCacheEntries(byte markers) {
+        boolean presentInInput = hasMarker(markers, INPUT_DOCUMENT_MARKER);
+        boolean cachedDocument = hasMarker(markers, CACHED_DOCUMENT_MARKER);
+        boolean cachedFault = hasMarker(markers, CACHED_FAULT_MARKER);
         if (!presentInInput) {
             // the document exists in the cache but not in the current input
             return new Tuple3<>(0L, 0L, cachedDocument || cachedFault ? 1L : 0L);
@@ -350,6 +359,14 @@ public class JsonReferenceParserJob {
             return new Tuple3<>(1L, 0L, 0L);
         }
         return new Tuple3<>(0L, cachedFault ? 1L : 0L, 0L);
+    }
+
+    private static boolean hasMarker(byte markers, byte marker) {
+        return (markers & marker) != 0;
+    }
+
+    private static String asString(CharSequence value) {
+        return value != null ? value.toString() : null;
     }
 
     /**
@@ -504,7 +521,7 @@ public class JsonReferenceParserJob {
                 while (ready.isEmpty() && rows.hasNext()) {
                     try {
                         processNextRow();
-                    } catch (Throwable t) {
+                    } catch (Exception t) {
                         switchToCatastrophicFailure(t);
                     }
                 }
@@ -512,7 +529,7 @@ public class JsonReferenceParserJob {
                     // flush the last, incomplete batch of this partition
                     try {
                         flushPendingBatch(pending, ready);
-                    } catch (Throwable t) {
+                    } catch (Exception t) {
                         switchToCatastrophicFailure(t);
                     }
                 }
@@ -579,7 +596,7 @@ public class JsonReferenceParserJob {
                             pendingChars = 0;
                         }
                     }
-                } catch (Throwable t) {
+                } catch (Exception t) {
                     // a single malformed record must not interrupt this long lasting job:
                     // the fatal failure is reported as a Fault for the affected document
                     // so it is not retried by the subsequent (incremental) runs either
@@ -928,7 +945,7 @@ public class JsonReferenceParserJob {
 
                 return new Tuple2<CharSequence, DocumentParsingResult>(id,
                         DocumentParsingResult.success(builder.build()));
-            } catch (Throwable e) {
+            } catch (Exception e) {
                 // fatal failure while building the document: reported as a fault rather than
                 // interrupting the job
                 log.error("fatal failure while building ExtractedDocumentMetadata of document " + id, e);

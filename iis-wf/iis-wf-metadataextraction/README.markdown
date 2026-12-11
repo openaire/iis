@@ -19,6 +19,23 @@ in `cermine_to_iis` tab.
 
 `Fault` records contain all the errors occurred while processing `DocumentContent` input records.
 
+## Crossref JSON reference parsing
+
+`JsonReferenceParserJob` reads one reference per JSON line and caches parsed documents and
+document faults by id. With no existing cache it parses the input directly. Incremental runs
+match compact identifiers against the cache and use an anti-join to exclude cached input;
+they do not group all input reference rows by document before parsing.
+
+On a first run parsing parallelism follows the input partitions. Gzip files are not splittable,
+so a small number of large files can limit concurrency even with many executor cores.
+
+The final parsed references still need to be grouped into one output record per document,
+so an exceptionally large document can require substantial executor memory. Spark shuffle
+and disk-only persisted results also need sufficient executor-local disk space. Executor
+errors such as `OutOfMemoryError` fail the task rather than being cached as document faults.
+Faults created by older versions are still reused, so inspect existing caches for
+resource-exhaustion faults before relying on them.
+
 ##Metadata extraction sanity test
 
 In order to be sure `iis-wf-metadataextraction` module handles PDF files properly without fatal failures such as:

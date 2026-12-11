@@ -4,23 +4,30 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.zip.GZIPOutputStream;
 
 import org.apache.hadoop.conf.Configuration;
+import org.apache.spark.sql.Row;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -530,6 +537,77 @@ class JsonReferenceParserJobTest extends TestWithSharedSparkSession {
                 ReportEntryFactory.createCounterReportEntry(COUNTER_FROMCACHE, 1)));
         assertTrue(secondRunReport.contains(
                 ReportEntryFactory.createCounterReportEntry(COUNTER_PROCESSED_TOTAL, 1)));
+    }
+
+    @Test
+    @DisplayName("Cache matching preserves repeated input references and excludes other cached documents")
+    void testCacheMatchingWithRepeatedReferencesAndInputSubset() throws Exception {
+        Path workingDir = createTempDir("jsonRefParserTest_cacheSubset");
+        Path initialInput = workingDir.resolve("input");
+        Path subsetInput = workingDir.resolve("input2");
+        Path missingIdInput = workingDir.resolve("input3");
+        Path initialOutput = workingDir.resolve("output");
+        Path subsetOutput = workingDir.resolve("output2");
+        Path missingIdOutput = workingDir.resolve("output3");
+        Path subsetReport = workingDir.resolve("report2");
+        Path missingIdReport = workingDir.resolve("report3");
+
+        writeGzippedJson(initialInput.resolve("records.json.gz"),
+                "{\"id\":\"cached\",\"ref\":{\"article-title\":\"Original\"}}\n"
+                        + "{\"id\":\"outside\",\"ref\":{\"article-title\":\"Outside\"}}\n");
+        writeGzippedJson(subsetInput.resolve("records.json.gz"),
+                "{\"id\":\"cached\",\"ref\":{\"article-title\":\"Changed\"}}\n"
+                        + "{\"id\":\"cached\",\"ref\":{\"article-title\":\"Changed again\"}}\n"
+                        + "{\"id\":\"new\",\"ref\":{\"article-title\":\"First\"}}\n"
+                        + "{\"id\":\"new\",\"ref\":{\"article-title\":\"Second\"}}\n"
+                        + "{\"id\":\"empty\",\"ref\":null}\n"
+                        + "{\"id\":\" \",\"ref\":{\"article-title\":\"Ignored\"}}\n");
+        writeGzippedJson(missingIdInput.resolve("records.json.gz"),
+                "{\"ref\":{\"article-title\":\"Missing id\"}}\n");
+
+        JsonReferenceParserJob.main(buildJobArgs(workingDir, initialInput, initialOutput,
+                workingDir.resolve("report")));
+        JsonReferenceParserJob.main(buildJobArgs(workingDir, subsetInput, subsetOutput, subsetReport));
+
+        Map<String, ExtractedDocumentMetadata> byId = new HashMap<>();
+        for (ExtractedDocumentMetadata document : readDocuments(subsetOutput)) {
+            byId.put(document.getId().toString(), document);
+        }
+        assertEquals(2, byId.size());
+        assertEquals("Original", byId.get("cached").getReferences().get(0).getBasicMetadata().getTitle().toString());
+        assertEquals(2, byId.get("new").getReferences().size());
+        List<ReportEntry> report = readReport(subsetReport);
+        assertTrue(report.contains(ReportEntryFactory.createCounterReportEntry(COUNTER_FROMCACHE, 1)));
+        assertTrue(report.contains(ReportEntryFactory.createCounterReportEntry(COUNTER_PROCESSED_TOTAL, 1)));
+        assertTrue(report.contains(ReportEntryFactory.createCounterReportEntry(COUNTER_DOCUMENTS, 2)));
+        assertTrue(report.contains(ReportEntryFactory.createCounterReportEntry(COUNTER_REFERENCES, 3)));
+
+        JsonReferenceParserJob.main(buildJobArgs(workingDir, missingIdInput, missingIdOutput, missingIdReport));
+        assertTrue(isEmptyDataStore(missingIdOutput.toString()));
+        List<ReportEntry> missingIdCounters = readReport(missingIdReport);
+        assertTrue(missingIdCounters.contains(ReportEntryFactory.createCounterReportEntry(COUNTER_FROMCACHE, 0)));
+        assertTrue(missingIdCounters.contains(ReportEntryFactory.createCounterReportEntry(COUNTER_PROCESSED_TOTAL, 0)));
+    }
+
+    @Test
+    @DisplayName("Executor errors are propagated rather than cached as document faults")
+    void testOutOfMemoryIsNotReportedAsDocumentFault() throws Exception {
+        Class<?> mapperClass = Class.forName(JsonReferenceParserJob.class.getName() + "$RowPartitionToReferenceMapper");
+        Constructor<?> constructor = mapperClass.getDeclaredConstructor(
+                String.class, String.class, int.class, int.class, int.class);
+        constructor.setAccessible(true);
+        Object mapper = constructor.newInstance("cermine", null, 1000, 1000, 1);
+        Method call = mapperClass.getDeclaredMethod("call", Iterator.class);
+        call.setAccessible(true);
+
+        Row row = mock(Row.class);
+        when(row.fieldIndex("id")).thenReturn(0);
+        when(row.get(0)).thenReturn("doc");
+        when(row.fieldIndex("ref")).thenReturn(1);
+        when(row.isNullAt(1)).thenThrow(new OutOfMemoryError("test"));
+
+        Iterator<?> results = (Iterator<?>) call.invoke(mapper, Arrays.asList(row).iterator());
+        assertThrows(OutOfMemoryError.class, results::hasNext);
     }
 
     @Test
