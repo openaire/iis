@@ -15,11 +15,6 @@
 
     <dependencies>
         <dependency>
-            <groupId>org.apache.pig</groupId>
-            <artifactId>piggybank</artifactId>
-        </dependency>
-
-        <dependency>
             <groupId>eu.dnetlib.iis</groupId>
             <artifactId>iis-schemas</artifactId>
             <version>${project.version}</version>
