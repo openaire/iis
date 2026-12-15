@@ -113,6 +113,17 @@ where fundingclass1 = "HFRI" and normalizedacro != 'unknown';
 
 drop table hfri_same_cat;
 
+-- patch for DEC '26 index - to remove after disambiguation is ready 
+delete from grants
+where fundingclass1 = 'HFRI'
+  and grantid in (
+    select grantid
+    from grants
+    where fundingclass1 = 'HFRI' and grantid is not null
+    group by grantid
+    having count(distinct id) > 1
+  );
+
 create index grants_index on grants (grantid,normalizedacro,acronym,fundingClass1,fundingClass2,id,nwo_opt2);
 create index grants2_index on grants(nwo_opt1,acronym,fundingClass1,fundingClass2,id,nwo_opt2);
 create index grants3_index on grants(nih_serialnumber,acronym,fundingClass1,id,nih_activity,nih_administeringic,nih_coreprojectnum,nih_orgname);
