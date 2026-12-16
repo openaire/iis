@@ -2,6 +2,12 @@ drop table if exists grants;
 
 create temp table jsoninp as select * from stdinput();
 update jsoninp set c1=regexpr('"jsonextrainfo":\s*"{}"',c1,'"jsonextrainfo":"{\"dossiernr\":\"\",\"NWOgebied\":\"\"}"');
+-- NWO (see the NWO rule in projects.sql):
+--   nwo_opt1 is the code matched in the text: dossiernr, or the project code when dossiernr is missing or empty
+--   (for NWO projects that have both, they are equal).
+--   nwo_opt2 is the division name (NWOgebied), only one of the optional context words: when it is missing or empty
+--   it is set to _^, which never matches (an empty value would give the pattern \b\b, which matches any text),
+--   and its regex metacharacters are escaped, e.g. ZonMw (domein).
 create table grants as select acronym,
      case when fundingclass1 = "HRZZ" and regexprmatches("\w{1,3}\-\d{2,4}\-\d{2,4}\-\d{4}",grantid) then grantid
           when fundingclass1 = "HFRI" and regexprmatches('^1η ΔΕΠ_', grantid) then 'DEP:1'
@@ -26,7 +32,12 @@ create table grants as select acronym,
                                                 then comprspaces(lower(regexpr("\/(.+)",grantid)))
                                                 else grantid end
           else grantid end as grantid,
-     fundingclass1,fundingclass2,id,c1 as nwo_opt2,case when c2 is not null then regexpr("\-",c2,".") else c2 end as nwo_opt1,
+     fundingclass1,fundingclass2,id,
+     case when c1 is null or trim(c1)='' then '_^'
+          else regexpr("([\.\^\$\*\+\?\(\)\[\]\{\}\|\\])",trim(c1),"\\\1") end as nwo_opt2,
+     case when c2 is not null and trim(c2)!='' then regexpr("\-",trim(c2),".")
+          when fundingclass1="NWO" and grantid is not null and trim(grantid)!='' then regexpr("\-",trim(grantid),".")
+          else null end as nwo_opt1,
      case when c3='' then '_^' else c3 end as nih_orgname,
      c4 as nih_activity,c5 as nih_administeringic,
      case when c6='' then regexpr('0*(\d+)$', c7) else regexpr('0*(\d+)', c6) end as nih_serialnumber,
