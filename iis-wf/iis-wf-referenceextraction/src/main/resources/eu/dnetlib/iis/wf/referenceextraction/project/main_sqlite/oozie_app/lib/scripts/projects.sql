@@ -250,7 +250,7 @@ setschema 'docid,prev,middle,next' select c1 as docid,textwindow2s(c2,15,1,5,"(?
 (regexpr("(\d{4})",middle) = grantid and fundingclass1="HRZZ" and (regexprmatches(normalizedacro,j2s(prev,middle,next)) or regexprmatches("croatian science foundation|\bhrzz\b",lower(j2s(prev,middle,next)) )     ) )
 
 or  (fundingclass1="NWO" and regexpr("(\b(?:(?:\w{2,12}(?:(?:\.|\-|\/)\w{1,12}){2,4})|(?:\d+))\b)",regexpr("\-",middle,"."))=nwo_opt1 and ((
- (regexprmatches("\bvici\b|\bvidi\b|dutch research council|\bveni\b|\bnwo\b|dutch|netherlands|\bdeepnl\b|\b"||lower(nwo_opt2)||"\b",lower(j2s(prev,middle,next)))) and not regexprmatches("^\d+$",nwo_opt1))
+ (regexprmatches("\bvici\b|\bvidi\b|dutch research council|\bveni\b|\bnwo\b|dutch|netherlands|\bdeepnl\b|\b"||lower(ifnull(nwo_opt2,'_^'))||"\b",lower(j2s(prev,middle,next)))) and not regexprmatches("^\d+$",nwo_opt1))
  or (regexprmatches("\bnwo\b|dutch research council",lower(j2s(prev,middle,next)))) ))
 
                                                                                                                          
