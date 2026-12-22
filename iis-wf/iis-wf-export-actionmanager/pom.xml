@@ -108,6 +108,11 @@
                                 <configuration>
                                     <shadedArtifactAttached>true</shadedArtifactAttached>
                                     <shadedClassifierName>uber</shadedClassifierName>
+                                    <!-- Classifier-only build: the main artifact stays the thin JAR, so its
+                                         published POM must keep every dependency. With the default (true) the
+                                         plugin installs/deploys a dependency-reduced POM instead, which silently
+                                         breaks the modules that resolve this thin JAR from the repository. -->
+                                    <createDependencyReducedPom>false</createDependencyReducedPom>
                                     <filters>
                                         <filter>
                                             <artifact>*:*</artifact>
@@ -206,7 +211,8 @@
                                 <configuration>
                                     <shadedArtifactAttached>true</shadedArtifactAttached>
                                     <shadedClassifierName>test-uber</shadedClassifierName>
-                                    <dependencyReducedPomLocation>${project.build.directory}/dependency-reduced-test-pom.xml</dependencyReducedPomLocation>
+                                    <!-- Same for the test classifier: attached artifact, main JAR unchanged. -->
+                                    <createDependencyReducedPom>false</createDependencyReducedPom>
                                     <filters>
                                         <filter>
                                             <artifact>*:*</artifact>
