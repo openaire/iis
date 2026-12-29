@@ -3,6 +3,7 @@ package eu.dnetlib.iis.wf.ingest.webcrawl.fundings;
 import java.io.IOException;
 import java.io.StringReader;
 
+import javax.xml.parsers.ParserConfigurationException;
 import javax.xml.parsers.SAXParser;
 import javax.xml.parsers.SAXParserFactory;
 
@@ -12,6 +13,7 @@ import org.apache.hadoop.io.NullWritable;
 import org.apache.hadoop.mapreduce.Mapper;
 import org.apache.log4j.Logger;
 import org.xml.sax.InputSource;
+import org.xml.sax.SAXException;
 import org.xml.sax.XMLReader;
 
 import eu.dnetlib.iis.metadataextraction.schemas.DocumentText;
@@ -29,7 +31,13 @@ public class WebcrawlFundingsIngester
 	@Override
 	protected void map(AvroKey<DocumentText> key, NullWritable value, Context context)
 			throws IOException, InterruptedException {
-		DocumentText xmlText = key.datum();
+		DocumentText output = extract(key.datum());
+		if (output != null) {
+			context.write(new AvroKey<DocumentText>(output), NullWritable.get());
+		}
+	}
+
+	static DocumentText extract(DocumentText xmlText) {
 		if (!StringUtils.isBlank(xmlText.getText())) {
 			try {
 				// disabling validation
@@ -44,15 +52,16 @@ public class WebcrawlFundingsIngester
 				WebcrawlFundingsHandler xmlHandler = new WebcrawlFundingsHandler();
 				saxParser.parse(new InputSource(new StringReader(xmlText.getText().toString())), xmlHandler);
 				if (!StringUtils.isBlank(xmlHandler.getFundingText())) {
-					DocumentText.Builder output = DocumentText.newBuilder();
-					output.setId(xmlText.getId());
-					output.setText(xmlHandler.getFundingText());
-					context.write(new AvroKey<DocumentText>(output.build()), NullWritable.get());
+					return DocumentText.newBuilder()
+							.setId(xmlText.getId())
+							.setText(xmlHandler.getFundingText())
+							.build();
 				}
-			} catch (Exception e) {
+			} catch (ParserConfigurationException | SAXException | IOException e) {
 				log.error("Fundings text extraction failed for id " + xmlText.getId() + 
 						" and text: " + xmlText.getText(), e);
 			}
 		}
+		return null;
 	}
 }
