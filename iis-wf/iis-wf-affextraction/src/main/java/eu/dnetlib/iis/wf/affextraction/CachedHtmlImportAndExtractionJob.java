@@ -157,7 +157,8 @@ public class CachedHtmlImportAndExtractionJob {
                         String cachedJson = x._2._2.get().getText().toString();
                         return updateJsonWithId(cachedJson, id);
                     });
-            cachedExtractedMeta.cache();
+            //cachedExtractedMeta.cache();
+            cachedExtractedMeta.persist(StorageLevel.DISK_ONLY());
             long retrievedFromCacheCount = cachedExtractedMeta.count();
 
             // Get CSV rows not found in cache that need processing
