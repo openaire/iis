@@ -26,19 +26,21 @@ public class HtmlToPlaintextIngester extends Mapper<AvroKey<DocumentText>, NullW
     @Override
     protected void map(AvroKey<DocumentText> key, NullWritable value, Context context)
             throws IOException, InterruptedException {
-        
-        DocumentText htmlText = key.datum();
-
-        final DocumentText.Builder output = DocumentText.newBuilder();
-        output.setId(htmlText.getId());
-        try {
-            // preserving newlines
-            output.setText(cleanNoMarkup(htmlText.getText().toString()));
-            context.write(new AvroKey<DocumentText>(output.build()), NullWritable.get());
-        } catch (Exception e) {
-            log.error("exception thrown when trying to extract text representation "
-                    + "from html document identified with: " + htmlText.getId(), e);
+        DocumentText output = extract(key.datum());
+        if (output != null) {
+            context.write(new AvroKey<DocumentText>(output), NullWritable.get());
         }
+    }
+
+    static DocumentText extract(DocumentText htmlText) {
+        if (htmlText.getText() == null) {
+            log.error("Cannot extract text from html document with null text: " + htmlText.getId());
+            return null;
+        }
+        return DocumentText.newBuilder()
+                .setId(htmlText.getId())
+                .setText(cleanNoMarkup(htmlText.getText().toString()))
+                .build();
     }
 
     private static String cleanNoMarkup(String input) {
