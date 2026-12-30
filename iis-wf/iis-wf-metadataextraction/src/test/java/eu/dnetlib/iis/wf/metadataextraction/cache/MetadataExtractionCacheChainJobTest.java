@@ -10,6 +10,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 import eu.dnetlib.iis.common.schemas.ReportEntry;
+import eu.dnetlib.iis.wf.importer.content.ContentRetrievalSparkSupport;
 import eu.dnetlib.iis.wf.metadataextraction.MetadataExtractorJob;
 
 /**
@@ -61,6 +62,24 @@ public class MetadataExtractionCacheChainJobTest {
         assertEquals("0", values.get("import.ingestPmc.processed.fault"));
         assertFalse(values.containsKey(MetadataExtractorJob.REPORT_KEY_PROCESSED_DOC_METADATA));
         assertFalse(values.containsKey("import.contents.pdf.correct"));
+    }
+
+    @Test
+    public void shouldPassRetrievalOptionsToSharedImporterParameters() {
+        MetadataExtractionCacheChainJob.Params params = new MetadataExtractionCacheChainJob.Params();
+        params.maxFileSizeMb = "7";
+        params.contentConnectionTimeout = 123;
+        params.contentReadTimeout = 456;
+        params.objectstoreS3Endpoint = "endpoint";
+        params.objectstoreS3KeystoreLocation = "keystore";
+
+        ContentRetrievalSparkSupport.Params importParams = params.toImportParams();
+
+        assertEquals("7", importParams.maxFileSizeMb);
+        assertEquals(123, importParams.contentConnectionTimeout);
+        assertEquals(456, importParams.contentReadTimeout);
+        assertEquals("endpoint", importParams.objectstoreS3Endpoint);
+        assertEquals("keystore", importParams.objectstoreS3KeystoreLocation);
     }
 
     private static Map<String, String> toValues(List<ReportEntry> entries) {

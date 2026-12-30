@@ -30,6 +30,7 @@ import eu.dnetlib.iis.common.schemas.ReportEntry;
 import eu.dnetlib.iis.common.spark.JavaSparkContextFactory;
 import eu.dnetlib.iis.importer.auxiliary.schemas.DocumentContentUrl;
 import eu.dnetlib.iis.metadataextraction.schemas.ExtractedDocumentMetadata;
+import eu.dnetlib.iis.wf.importer.content.ContentRetrievalSparkSupport;
 import eu.dnetlib.iis.wf.importer.content.DocumentContentUrlBasedImporterJob;
 import eu.dnetlib.iis.wf.importer.content.DocumentTextUrlBasedImporterJob;
 import eu.dnetlib.iis.wf.importer.content.RetrievalCounters;
@@ -43,19 +44,8 @@ import pl.edu.icm.sparkutils.avro.SparkAvroSaver;
 import scala.Tuple2;
 
 /**
- * Spark port of the Oozie metadata extraction cache workflows:
- * <ul>
- *   <li>{@code eu/dnetlib/iis/wf/metadataextraction/cache/chain/oozie_app} (cache chain)</li>
- *   <li>{@code eu/dnetlib/iis/wf/metadataextraction/cache/create/oozie_app} (cache create)</li>
- *   <li>{@code eu/dnetlib/iis/wf/metadataextraction/cache/update/oozie_app} (cache update)</li>
- * </ul>
+ * Spark port of the Oozie metadata extraction cache workflows.
  *
- * <p>This is the "simplification" approach: the cache hierarchy (which in Oozie was spread over a
- * cumbersome set of conditional transitions plus ZooKeeper/HDFS lock and cache id management
- * utility actions) is offloaded into the Spark job, following the pattern already established by
- * {@code CachedWebCrawlerJob} / {@code CacheStorageUtils}. The surrounding reusable workflows
- * ({@code identify_by_checksum}, {@code cache/builder}, {@code importer/content_url/chain}) remain
- * Airflow DAGs.</p>
  *
  * <p>The input is a {@link DocumentContent} datastore whose ids are content checksums (result of
  * the checksum preprocessing transformation, so cache entries are identified by content checksum
@@ -78,8 +68,7 @@ import scala.Tuple2;
  *       does not need to return anything).</li>
  * </ol>
  *
- * <p>Cached faults are never propagated to the output; only newly produced faults are written,
- * exactly as in the original workflows.</p>
+ * <p>Cached faults are never propagated to the output; only newly produced faults are written.</p>
  */
 public class MetadataExtractionCacheChainJob {
 
@@ -104,8 +93,7 @@ public class MetadataExtractionCacheChainJob {
             LockManager lockManager = LockManagerUtils.instantiateLockManager(
                     params.lockManagerFactoryClassName, hadoopConf);
 
-            boolean contentInput = !StringUtils.isBlank(params.input);
-            if (!contentInput) {
+            if (StringUtils.isBlank(params.input)) {
                 throw new IllegalArgumentException("-input (DocumentContentUrl) must be provided");
             }
 
@@ -144,9 +132,8 @@ public class MetadataExtractionCacheChainJob {
                     .distinct()
                     .mapToPair(id -> new Tuple2<>(id, Boolean.TRUE));
 
-            // skip already extracted content (mirrors the skip_extracted / skip_extracted_without_meta
-            // PIG transformers: an id is skipped when it has ANY cached meta record, including the
-            // empty marker records written for faulted documents).
+            // Skipping already extracted content: an id is skipped when it has ANY cached meta record, 
+            // including the empty marker records written for faulted documents.
             // Only these urls get their content imported below -- this is what keeps the object store
             // traffic limited to the documents that are actually going to be processed.
             JavaRDD<DocumentContentUrl> toBeProcessedUrls = inputUrls
@@ -176,8 +163,7 @@ public class MetadataExtractionCacheChainJob {
 
             if (params.activeMetadataExtraction && hasWork) {
                 if (params.isPmcMode()) {
-                    // PMC/JATS path -- the Oozie ingest_pmc_prefetched chain folded in:
-                    // import plaintext -> ingest JATS -> convert to the common metadata schema.
+                    // PMC/JATS path.
                     // The retrieval runs inside the ingestion job's counting pass (one action) and the
                     // outcome counters come back with it, so no accumulator is involved.
                     JavaRDD<RetrievedText> retrievedText =
@@ -199,7 +185,7 @@ public class MetadataExtractionCacheChainJob {
                             params.reportPropertiesPrefix));
                     reports = sc.parallelize(pmcReports);
                 } else {
-                    // PDF path -- content retrieval is embedded here (the Oozie prefetched step) so the
+                    // PDF path -- content retrieval is embedded here so the
                     // bytes are fetched for the not-yet-cached documents only, without materialization.
                     // Retrieval and extraction fuse into one stage, so the extraction job's counting
                     // pass is also what produces the retrieval counters (exact, one action).
@@ -366,8 +352,6 @@ public class MetadataExtractionCacheChainJob {
         // --- execution mode ---
         /**
          * {@code pdf} (default) extracts with Grobid/CERMINE, {@code pmc} ingests JATS/PMC XML.
-         * This replaces the Oozie {@code metadata_extractor_app_name} selector: the same job then
-         * runs either the {@code metadata_extractor} or the {@code ingest_pmc_metadata} chain.
          */
         @Parameter(names = "-extractionMode")
         public String extractionMode = "pdf";
@@ -396,8 +380,8 @@ public class MetadataExtractionCacheChainJob {
         }
 
         /** Retrieval parameters handed over to the in-process content importer. */
-        public DocumentContentUrlBasedImporterJob.Params toImportParams() {
-            DocumentContentUrlBasedImporterJob.Params importParams = new DocumentContentUrlBasedImporterJob.Params();
+        public ContentRetrievalSparkSupport.Params toImportParams() {
+            ContentRetrievalSparkSupport.Params importParams = new ContentRetrievalSparkSupport.Params();
             importParams.maxFileSizeMb = maxFileSizeMb;
             importParams.contentConnectionTimeout = contentConnectionTimeout;
             importParams.contentReadTimeout = contentReadTimeout;

@@ -19,12 +19,9 @@ import pl.edu.icm.sparkutils.avro.SparkAvroSaver;
 import scala.Tuple2;
 
 /**
- * Spark port of the {@code dedup.pig} script executed by the Oozie
- * {@code eu/dnetlib/iis/wf/importer/content_url/dedup/oozie_app} workflow.
  *
  * <p>Deduplicates {@link DocumentContentUrl} records by the (id, contentChecksum) pair keeping
- * an arbitrary single record per group, exactly as the original PIG script did
- * ({@code GROUP data BY (id, contentChecksum); LIMIT data 1}).</p>
+ * an arbitrary single record per group.</p>
  */
 public class DocumentContentUrlDedupJob {
 

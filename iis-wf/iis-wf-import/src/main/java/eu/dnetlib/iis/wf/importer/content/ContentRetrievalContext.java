@@ -17,6 +17,8 @@ import eu.dnetlib.iis.common.WorkflowRuntimeParameters;
 
 /**
  * Encapsulates all content retrieval parameters.
+ * This class is not thread-safe.
+ *
  * @author mhorst
  *
  */
@@ -105,15 +107,11 @@ public class ContentRetrievalContext implements AutoCloseable {
      * client left behind by every partition would accumulate threads and sockets for the whole life
      * of the executor JVM.
      *
-     * <p>Idempotent, and a no-op when no S3 client was created (no object store endpoint
-     * configured).</p>
+     * <p>With sequential use, repeated calls are a no-op unless another client is set. Closing
+     * also does nothing when no S3 client is set.</p>
      */
     @Override
     public void close() {
-        // the field is cleared before shutting down (claim then release): the context stops handing
-        // out a client that is about to be dead, and a second/concurrent close() sees null and does
-        // nothing instead of shutting the same client down twice. The local reference keeps the
-        // instance reachable for the shutdown call itself.
         AmazonS3 client = s3Client;
         s3Client = null;
         if (client == null) {

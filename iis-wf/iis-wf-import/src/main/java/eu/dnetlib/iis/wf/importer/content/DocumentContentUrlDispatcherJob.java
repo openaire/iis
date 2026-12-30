@@ -32,8 +32,7 @@ import pl.edu.icm.sparkutils.avro.SparkAvroSaver;
  * Spark port of {@link DocumentContentUrlDispatcher}.
  *
  * <p>Dispatches {@link DocumentContentUrl} records to dedicated output ports based on their
- * (lower-cased) mime type. The port definitions (name, mime types, report entry key) mirror the
- * Oozie {@code eu/dnetlib/iis/wf/importer/content_url/chain/oozie_app} workflow configuration.</p>
+ * (lower-cased) mime type.</p>
  *
  * <p>Records with a null mime type or with a mime type not assigned to any port are dropped
  * (with a warning), exactly like the MapReduce implementation.</p>
@@ -123,6 +122,7 @@ public class DocumentContentUrlDispatcherJob {
             for (String mimeType : StringUtils.split(port.mimeTypesCsv, ',')) {
                 String trimmed = mimeType.trim();
                 if (!trimmed.isEmpty() && !UNDEFINED.equals(trimmed)) {
+                    // If multiple ports declare the same MIME type, the last port in the list wins.
                     mimeTypeToPort.put(trimmed.toLowerCase(), port.name);
                 }
             }

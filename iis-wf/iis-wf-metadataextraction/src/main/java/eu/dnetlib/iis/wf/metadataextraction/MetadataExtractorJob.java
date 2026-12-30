@@ -146,18 +146,7 @@ public class MetadataExtractorJob {
         JavaRDD<ExtractionRecord> records = input
                 .mapPartitions(partition -> new ExtractionPartitionIterator(partition, params))
                 .filter(record -> record != null);
-        // DISK_ONLY, not cache(): cache() is MEMORY_AND_DISK, and an ExtractionRecord carries the
-        // extracted document text (tens of KB per record) together with its faults. Held as
-        // deserialized Java objects that is an order of magnitude larger than the serialized form
-        // (Avro strings become two-byte String payloads), so it would fill the storage region,
-        // put pressure on the heap used by the PDF parsing itself and, once partitions get evicted,
-        // re-run the extraction (i.e. call Grobid again) on every subsequent pass.
-        //
-        // Persisting serialized blocks on the executor local disk (spark.local.dir) keeps the heap
-        // free and bounds the memory cost to a fixed buffer. The records are scanned several times
-        // (the counting pass below plus the meta/fault/transientFault writes, the cache update and
-        // the output write in the chain job), so local-disk reads are much cheaper than repeating
-        // the extraction.
+
         records.persist(StorageLevel.DISK_ONLY());
 
         JavaRDD<ExtractedDocumentMetadata> meta = records
@@ -175,15 +164,7 @@ public class MetadataExtractorJob {
         long faultCount = 0;
         long transientFaultCount = 0;
         long invalidPdfCount = 0;
-        // Exact counters, and no extra pass: the numbers are the RESULT of one job over the persisted
-        // records (one ExtractionCounts per partition, summed on the driver). This pass is the one
-        // that materializes the persistence above, so it replaces the three count() scans the earlier
-        // implementation needed -- and unlike accumulator updates performed inside a mapPartitions
-        // transformation, a task result is taken only from the successful attempt, so retried or
-        // speculatively executed tasks can not inflate the numbers. The retrieval counters of the
-        // content stage arrive the same way, carried by a trailer record per partition, because this
-        // job is the single consumer of that stage. The Oozie implementation got the same guarantee
-        // from the MapReduce output counters.
+
         for (ExtractionCounts counts : records.mapPartitions(ExtractionRecord::countPerPartition).collect()) {
             metaCount += counts.meta;
             faultCount += counts.fault;
@@ -483,17 +464,15 @@ public class MetadataExtractorJob {
         private ExtractionRecord fetchNext() {
             while (input.hasNext()) {
                 RetrievedContent retrieved = input.next();
+                ExtractionRecord record;
                 try {
-                    ExtractionRecord record = process(retrieved);
-                    if (record != null) {
-                        return record;
-                    }
+                    record = process(retrieved);
                 } catch (Exception e) {
-                    // A single unexpected record must not fail the whole partition, but it must not
-                    // vanish either: report it as a fault (with the empty meta marker, so it is not
-                    // retried on every following run) exactly like a handled extraction failure.
-                    log.error("unexpected error while processing record, reporting a fault", e);
-                    return unexpectedFailure(retrieved, e);
+                    log.error("unexpected error while processing record", e);
+                    record = unexpectedFailure(retrieved, e);
+                }
+                if (record != null) {
+                    return record;
                 }
             }
             close();

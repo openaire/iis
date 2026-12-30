@@ -8,16 +8,12 @@ import org.apache.log4j.Logger;
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
 
-import com.google.common.collect.Lists;
-
-import eu.dnetlib.iis.common.report.ReportEntryFactory;
 import eu.dnetlib.iis.common.schemas.ReportEntry;
 import eu.dnetlib.iis.importer.auxiliary.schemas.DocumentContentUrl;
 import eu.dnetlib.iis.metadataextraction.schemas.DocumentText;
 import pl.edu.icm.sparkutils.avro.SparkAvroSaver;
 
 /**
- * Spark port of {@link DocumentTextUrlBasedImporterMapper}.
  *
  * <p>Retrieves the text content referenced by every {@link DocumentContentUrl} (for the PMC/JATS
  * path this is the XML record itself) and decodes it into a {@link DocumentText} datastore. This is
@@ -28,11 +24,9 @@ import pl.edu.icm.sparkutils.avro.SparkAvroSaver;
  *   PMC path : DocumentContentUrl -> DocumentText    (chars)  -> JATS ingestion
  * </pre>
  *
- * <p>The retrieval machinery (object store endpoint, credentials, size limits, failure handling) is
- * the shared one: the {@link ContentRetrievalContext} factory and the parameter object are taken
- * from {@link DocumentContentUrlBasedImporterJob}, so both importers behave identically. As in the
- * MapReduce mapper, every retrieval failure other than a missing S3 endpoint is counted as
- * "unavailable" and does not fail the job.</p>
+ * <p>The retrieval configuration and context lifecycle are shared through
+ * {@link ContentRetrievalSparkSupport}. Every retrieval failure other
+ * than a missing S3 endpoint is counted as "unavailable" and does not fail the job.</p>
  */
 public class DocumentTextUrlBasedImporterJob {
 
@@ -54,28 +48,18 @@ public class DocumentTextUrlBasedImporterJob {
      * {@link RetrievalCounters}), never from a global incremented while the retrieval was running.</p>
      */
     public static JavaRDD<RetrievedText> importText(JavaSparkContext sc, JavaRDD<DocumentContentUrl> input,
-            DocumentContentUrlBasedImporterJob.Params params) {
-        if (params.hadoopConf == null) {
-            params.hadoopConf = DocumentContentUrlBasedImporterJob.toMap(sc.hadoopConfiguration());
-        }
+            ContentRetrievalSparkSupport.Params params) {
+        ContentRetrievalSparkSupport.prepareHadoopConfiguration(sc, params);
         return input.mapPartitions(partition -> new TextRetrievalIterator(partition, params));
     }
 
     /**
-     * Builds the report entries for the given counters.
+     * Builds the report entries for the given counters using the shared content importer reporting.
      *
      * @param prefix report key prefix, e.g. {@code import.contents.jats} for the PMC path
      */
     public static List<ReportEntry> reportEntries(RetrievalCounters counters, String prefix) {
-        return Lists.newArrayList(
-                ReportEntryFactory.createCounterReportEntry(prefix + ".correct",
-                        counters.getCorrect()),
-                ReportEntryFactory.createCounterReportEntry(prefix + ".invalid.sizeExceeded",
-                        counters.getSizeExceeded()),
-                ReportEntryFactory.createCounterReportEntry(prefix + ".invalid.sizeInvalid",
-                        counters.getSizeInvalid()),
-                ReportEntryFactory.createCounterReportEntry(prefix + ".invalid.unavailable",
-                        counters.getUnavailable()));
+        return ContentRetrievalSparkSupport.reportEntries(counters, prefix);
     }
 
     /** Persists the retrieved text, skipping the records whose retrieval was not successful. */
@@ -98,10 +82,10 @@ public class DocumentTextUrlBasedImporterJob {
         private final transient ContentRetrievalContext contentRetrievalContext;
 
         TextRetrievalIterator(Iterator<DocumentContentUrl> partition,
-                DocumentContentUrlBasedImporterJob.Params params) {
+                ContentRetrievalSparkSupport.Params params) {
             this.urls = partition;
             // the S3 client held by the context is not serializable -> instantiate inside the task
-            this.contentRetrievalContext = DocumentContentUrlBasedImporterJob.createRetrievalContext(params);
+            this.contentRetrievalContext = ContentRetrievalSparkSupport.createRetrievalContext(params);
         }
 
         @Override

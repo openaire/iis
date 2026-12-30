@@ -32,11 +32,11 @@ public class DocumentTextUrlBasedImporterJobTest {
     @TempDir
     public Path tempDir;
 
-    private DocumentContentUrlBasedImporterJob.Params params;
+    private ContentRetrievalSparkSupport.Params params;
 
     @BeforeEach
     public void beforeEach() {
-        params = new DocumentContentUrlBasedImporterJob.Params();
+        params = new ContentRetrievalSparkSupport.Params();
         params.maxFileSizeMb = "1";
         params.contentConnectionTimeout = 1000;
         params.contentReadTimeout = 1000;

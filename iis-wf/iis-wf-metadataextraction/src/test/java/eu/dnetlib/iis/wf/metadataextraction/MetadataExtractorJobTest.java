@@ -1,14 +1,20 @@
 package eu.dnetlib.iis.wf.metadataextraction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.stream.Collectors;
 
 import org.apache.spark.api.java.JavaSparkContext;
@@ -129,6 +135,47 @@ public class MetadataExtractorJobTest extends TestWithSharedSparkSession {
         // otherwise the job succeeds with no outputs, no faults and no retrieval counters at all
         IllegalStateException exception = assertThrows(IllegalStateException.class, iterator::hasNext);
         assertEquals("Got S3 link but no S3 endpoint was specified", exception.getMessage());
+    }
+
+    @Test
+    public void shouldSkipUnexpectedFailuresWithoutIdBeforeEmittingTrailer() {
+        DocumentContent failingContent = mock(DocumentContent.class);
+        when(failingContent.getId()).thenReturn("doc-failure");
+        when(failingContent.getPdf()).thenThrow(new IllegalStateException("unexpected failure"));
+        List<RetrievedContent> input = Arrays.asList(
+                RetrievedContent.correct(new DocumentContent()),
+                RetrievedContent.correct(new DocumentContent()),
+                RetrievedContent.correct(content("doc-1", "not a pdf")),
+                RetrievedContent.correct(failingContent),
+                RetrievedContent.correct(new DocumentContent()),
+                RetrievedContent.correct(new DocumentContent()),
+                RetrievedContent.correct(content("doc-2", "not a pdf")),
+                RetrievedContent.correct(new DocumentContent()),
+                RetrievedContent.skipped(RetrievalOutcome.SIZE_INVALID));
+        MetadataExtractorJob.ExtractionPartitionIterator iterator =
+                new MetadataExtractorJob.ExtractionPartitionIterator(input.iterator(), new MetadataExtractorJob.Params());
+
+        for (int i = 0; i < 3; i++) {
+            assertTrue(iterator.hasNext());
+            assertTrue(iterator.hasNext());
+            MetadataExtractorJob.ExtractionCounts counts = MetadataExtractorJob.ExtractionRecord
+                    .countPerPartition(Collections.singletonList(iterator.next()).iterator()).next();
+            assertEquals(1, counts.meta);
+            assertEquals(1, counts.fault);
+            assertEquals(i == 1 ? 0 : 1, counts.invalidPdfHeader);
+            assertEquals(0, counts.retrievalCounters.total());
+        }
+
+        assertTrue(iterator.hasNext());
+        MetadataExtractorJob.ExtractionCounts trailer = MetadataExtractorJob.ExtractionRecord
+                .countPerPartition(Collections.singletonList(iterator.next()).iterator()).next();
+        assertEquals(0, trailer.meta);
+        assertEquals(0, trailer.fault);
+        assertEquals(8, trailer.retrievalCounters.getCorrect());
+        assertEquals(1, trailer.retrievalCounters.getSizeInvalid());
+        assertEquals(9, trailer.retrievalCounters.total());
+        assertFalse(iterator.hasNext());
+        assertThrows(NoSuchElementException.class, iterator::next);
     }
 
     private static DocumentContent content(String id, String payload) {

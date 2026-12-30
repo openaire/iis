@@ -16,8 +16,8 @@ import com.amazonaws.services.s3.AmazonS3;
  *
  * <p>Each partition builds its own context and therefore its own S3 client, holding an HTTP
  * connection pool and an idle-connection reaper thread. Spark reuses executor JVMs across
- * partitions, so the context must be closeable and closing it must be safe in every situation
- * (never created, already closed, failing shutdown).</p>
+ * partitions, so the context must be closeable even when the client was never created, already
+ * closed, or fails to shut down.</p>
  */
 public class ContentRetrievalContextTest {
 
@@ -30,8 +30,6 @@ public class ContentRetrievalContextTest {
 
         // when
         context.close();
-        // closing twice happens in practice: on normal partition exhaustion and again from the
-        // Spark task completion listener
         context.close();
 
         // then

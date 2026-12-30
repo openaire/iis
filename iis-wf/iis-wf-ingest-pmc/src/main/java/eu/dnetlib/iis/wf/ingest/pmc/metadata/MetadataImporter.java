@@ -144,7 +144,8 @@ public class MetadataImporter extends Mapper<AvroKey<DocumentText>, NullWritable
 	 * @throws IOException
 	 */
 	public static CharSequence extractText(String xmlInput, Namespace oaiNamespace)
-			throws JDOMException, IOException {		SAXBuilder builder = new SAXBuilder();
+			throws JDOMException, IOException {
+		SAXBuilder builder = new SAXBuilder();
 		builder.setValidation(false);
 		builder.setFeature("http://xml.org/sax/features/validation", false);
 		builder.setFeature("http://apache.org/xml/features/nonvalidating/load-dtd-grammar", false);
