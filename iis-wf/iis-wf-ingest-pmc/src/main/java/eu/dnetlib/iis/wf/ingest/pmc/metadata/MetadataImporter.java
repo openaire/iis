@@ -143,7 +143,7 @@ public class MetadataImporter extends Mapper<AvroKey<DocumentText>, NullWritable
 	 * @throws JDOMException
 	 * @throws IOException
 	 */
-	protected static CharSequence extractText(String xmlInput, Namespace oaiNamespace)
+	public static CharSequence extractText(String xmlInput, Namespace oaiNamespace)
 			throws JDOMException, IOException {
 		SAXBuilder builder = new SAXBuilder();
 		builder.setValidation(false);
@@ -166,7 +166,7 @@ public class MetadataImporter extends Mapper<AvroKey<DocumentText>, NullWritable
 	 * @throws SAXException
 	 * @throws IOException
 	 */
-	protected static void extractMetadata(String xmlInput, ExtractedDocumentMetadata.Builder output)
+	public static void extractMetadata(String xmlInput, ExtractedDocumentMetadata.Builder output)
 			throws ParserConfigurationException, SAXException, IOException {
 		SAXParserFactory saxFactory = SAXParserFactory.newInstance();
 		saxFactory.setValidating(false);
